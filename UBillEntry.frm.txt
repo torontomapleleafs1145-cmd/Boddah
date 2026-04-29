@@ -1,0 +1,4538 @@
+﻿'**UserForm name:** UBillEntry
+'**Purpose:** The main form for creating and editing bills.
+'**Date last updated:** April 26, 2026
+
+Option Explicit
+
+Dim CancelClose As Boolean
+
+#If VBA7 Then
+    Private Declare PtrSafe Function FindWindow Lib "user32" Alias "FindWindowA" _
+        (ByVal lpClassName As String, ByVal lpWindowName As String) As LongPtr
+    Private Declare PtrSafe Function SetForegroundWindow Lib "user32" _
+        (ByVal hWnd As LongPtr) As Long
+#Else
+    Private Declare Function FindWindow Lib "user32" Alias "FindWindowA" _
+        (ByVal lpClassName As String, ByVal lpWindowName As String) As Long
+    Private Declare Function SetForegroundWindow Lib "user32" _
+        (ByVal hWnd As Long) As Long
+#End If
+' Flag to prevent Initialize from auto-setting bill number for PDF generation
+Private m_SkipAutoNumbering As Boolean
+Public mSuppressCSREvent As Boolean  ' **NEW: Flag to prevent CSR warning during bill load**
+Public mAddrRerateOrigPostal As String
+Public mAddrRerateOrigCompany As String
+Public mAddrRerateOrigAddr1 As String
+Public mAddrRerateOrigAddr2 As String
+Public mAddrRerateOrigAddr3 As String
+Public mAddrRerateOrigCity As String
+Public mAddrRerateOrigProvince As String
+Public mAddrRerateOrigContact As String
+Public mAddrRerateOrigPhone As String
+Public mAddrRerateOrigExt As String
+Public mAddrRerateOrigNotes As String
+Public mAddrRerateOrigTailgate As Boolean
+Public mAddrRerateOrigAppt As Boolean
+
+
+' --- LAST MODIFIED APRIL 26, 2026
+Private Function IsBillShipped() As Boolean
+    On Error GoTo ErrorHandler
+
+    IsBillShipped = (UCase$(Trim$(CStr(Me.Field52.Value))) <> "NOT YET SHIPPED")
+
+    Exit Function
+
+ErrorHandler:
+    IsBillShipped = False
+    Call HandleError("UBillEntry.IsBillShipped", Err.Number, Err.Description, _
+        "Field52 value " & CStr(Me.Field52.Value))
+End Function
+
+' --- LAST MODIFIED APRIL 26, 2026
+Private Function IsAlwaysLockedField(ByVal ctrlName As String) As Boolean
+    On Error GoTo ErrorHandler
+
+    Select Case UCase$(Trim$(ctrlName))
+        Case "FIELD1", "FIELD18", "FIELD19", "FIELD20", _
+             "FIELD4", "FIELD5", "FIELD6", "FIELD7", "FIELD8", _
+             "FIELD58", "FIELD59", _
+             "FIELD21", "FIELD22", "FIELD23", "FIELD24", "FIELD25", _
+             "FIELD26", "FIELD27", "FIELD28", "FIELD29", _
+             "FIELD50", "FIELD52"
+            IsAlwaysLockedField = True
+
+        Case Else
+            IsAlwaysLockedField = False
+    End Select
+
+    Exit Function
+
+ErrorHandler:
+    IsAlwaysLockedField = True
+    Call HandleError("UBillEntry.IsAlwaysLockedField", Err.Number, Err.Description, _
+        "Control name " & ctrlName)
+End Function
+
+Private Sub SetBillEditableFieldsLocked(ByVal lockState As Boolean)
+    '--- LAST MODIFIED APRIL 26, 2026
+    On Error GoTo ErrorHandler
+
+    Dim ctrl As Control
+    Dim fieldNum As Long
+    Dim ctrlName As String
+    Dim bIsRated As Boolean
+
+    bIsRated = Billing.isRated
+
+    For Each ctrl In Me.Controls
+        ctrlName = UCase$(Trim$(ctrl.Name))
+
+        If Left$(ctrlName, 5) = "FIELD" Then
+            If IsNumeric(Mid$(ctrlName, 6)) Then
+                fieldNum = CLng(Mid$(ctrlName, 6))
+
+                If Not IsAlwaysLockedField(ctrlName) Then
+                    Select Case fieldNum
+                        Case 9, 10, 11, 13, 14, 15
+                            On Error Resume Next
+                            If lockState Then
+                                ctrl.Locked = True
+                            Else
+                                ctrl.Locked = bIsRated
+                            End If
+                            On Error GoTo ErrorHandler
+
+                        Case 49, 51, 57
+                            'Hidden metadata / label controls - do nothing.
+
+                        Case Else
+                            On Error Resume Next
+                            ctrl.Locked = lockState
+                            On Error GoTo ErrorHandler
+                    End Select
+                Else
+                    On Error Resume Next
+                    ctrl.Locked = True
+                    On Error GoTo ErrorHandler
+                End If
+            End If
+        End If
+    Next ctrl
+
+    'Always preserve the dedicated CSR logic.
+    Call UpdateCSRFieldState
+
+    'Always preserve rating-based locking when the bill is rated.
+    If bIsRated Then Call LockRatingFields(True)
+
+    Exit Sub
+
+ErrorHandler:
+    Call HandleError("UBillEntry.SetBillEditableFieldsLocked", Err.Number, Err.Description, "Lock state " & lockState)
+End Sub
+
+
+Private Sub UpdateLockUnlockButtonState()
+    '--- LAST MODIFIED APRIL 26, 2026
+    On Error GoTo ErrorHandler
+
+    If UCase(Trim(CStr(Me.Field52.Value))) = "NOT YET SHIPPED" Then
+        Me.btnLockUnlock.Visible = False
+        Exit Sub
+    Else
+        Me.btnLockUnlock.Visible = True
+    End If
+
+    If Me.Field2.Locked Then
+        Me.btnLockUnlock.Caption = "UNLOCK"
+        Me.btnLockUnlock.ForeColor = &HFF
+    Else
+        Me.btnLockUnlock.Caption = "LOCK"
+        Me.btnLockUnlock.ForeColor = &HFF0000
+    End If
+
+    Exit Sub
+
+ErrorHandler:
+    Call HandleError("UBillEntry.UpdateLockUnlockButtonState", Err.Number, Err.Description, "Updating btnLockUnlock state")
+End Sub
+
+Public Sub ApplyBillLockState()
+    '--- LAST MODIFIED APRIL 26, 2026
+    On Error GoTo ErrorHandler
+
+    If UCase(Trim(CStr(Me.Field52.Value))) = "NOT YET SHIPPED" Then
+        Call SetBillEditableFieldsLocked(False)
+
+        If UCase(Trim(CStr(Me.Field57.Value))) = "TRUE" Or _
+           Trim(CStr(Me.Field57.Value)) = "1" Then
+            Call LockRatingFields(True)
+        Else
+            Call LockRatingFields(False)
+        End If
+    Else
+        Call SetBillEditableFieldsLocked(True)
+        Call LockRatingFields(True)
+    End If
+
+    Call UpdateLockUnlockButtonState
+    Exit Sub
+
+ErrorHandler:
+    Call HandleError("UBillEntry.ApplyBillLockState", Err.Number, Err.Description, _
+                     "Applying bill lock state")
+End Sub
+
+Public Sub RestorePendingAddressRerateOriginalAddress()
+    '--- LAST MODIFIED APRIL 23, 2026
+    On Error GoTo ErrorHandler
+
+    Me.Field18.Value = mAddrRerateOrigPostal
+    Me.Field19.Value = mAddrRerateOrigTailgate
+    Me.Field20.Value = mAddrRerateOrigAppt
+    Me.Field21.Value = mAddrRerateOrigCompany
+    Me.Field22.Value = mAddrRerateOrigAddr1
+    Me.Field23.Value = mAddrRerateOrigAddr2
+    Me.Field24.Value = mAddrRerateOrigAddr3
+    Me.Field25.Value = mAddrRerateOrigCity
+    Me.Field26.Value = mAddrRerateOrigProvince
+    Me.Field27.Value = mAddrRerateOrigContact
+    Me.Field28.Value = mAddrRerateOrigPhone
+    Me.Field29.Value = mAddrRerateOrigExt
+    Me.Field50.Value = mAddrRerateOrigNotes
+
+    Exit Sub
+
+ErrorHandler:
+    Call HandleError("UBillEntry.RestorePendingAddressRerateOriginalAddress", Err.Number, Err.Description, "Restoring pending address rerate original address")
+End Sub
+
+' --- LAST MODIFIED APRIL 21, 2026
+Private Sub ApplyPageLayout(ByVal pageNum As Integer)
+    On Error GoTo ErrorHandler
+
+    ' --- Set form dimensions.
+    Me.width = 525
+    Me.height = 525
+
+    ' --- Position the form on screen.
+    If SearchModeActive Then
+        Call PositionSearchForms
+    Else
+        Me.StartUpPosition = 0
+        Me.Left = Application.Left + (Application.width - Me.width) / 2
+        Me.Top = Application.Top + (Application.height - Me.height) / 2
+    End If
+
+    Dim offset As Single
+    If pageNum = 1 Then
+        offset = 0
+    Else
+        offset = -525
+    End If
+
+    ' --- Page 1 design positions (from control dump).
+    ' --- Page 2 controls have Left >= 525 in design; offset shifts them into view.
+    ' --- All Left values below are the TRUE design positions from the control dump.
+    ' --- offset = 0 for page 1, -525 for page 2.
+
+    Me.Label1.Left = 66 + offset
+    Me.Image1.Left = 6 + offset
+    Me.Label2.Left = 360
+    Me.Field1.Left = 426
+    Me.Label3.Left = 198 + offset
+    Me.Field3.Left = 246 + offset
+    Me.Label4.Left = 6 + offset
+    Me.Field4.Left = 6 + offset
+    Me.Field5.Left = 6 + offset
+    Me.Field6.Left = 6 + offset
+    Me.Field7.Left = 6 + offset
+    Me.Field58.Left = 6 + offset
+    Me.Field59.Left = 6 + offset
+    Me.Field8.Left = 102 + offset
+    Me.Label5.Left = 6 + offset
+    Me.Field21.Left = 330 + offset
+    Me.Field22.Left = 294 + offset
+    Me.Field23.Left = 294 + offset
+    Me.Field24.Left = 294 + offset
+    Me.Field25.Left = 264 + offset
+    Me.Label7.Left = 6 + offset
+    Me.Field2.Left = 81.65 + offset
+    Me.CreateMultipleBillsBtn.Left = 120 + offset
+    Me.btnModifyOriginAddress.Left = 60 + offset
+    'Me.Label25.Left = 6 + offset
+    Me.Field27.Left = 66 + offset
+    Me.Label26.Left = 6 + offset
+    Me.Label27.Left = 216 + offset
+    Me.Field28.Left = 300 + offset
+    Me.Field13.Left = 48 + offset
+    Me.Label32.Left = 204 + offset
+    Me.Label6.Left = 204 + offset
+    Me.Label33.Left = 234 + offset
+    Me.Label34.Left = 234 + offset
+    Me.Label35.Left = 234 + offset
+    Me.Label36.Left = 234 + offset
+    Me.Label37.Left = 234 + offset
+    Me.Field18.Left = 300 + offset
+    Me.Label38.Left = 234 + offset
+    Me.Label39.Left = 198 + offset
+    Me.Label41.Left = 0 + offset
+    Me.Field19.Left = 6 + offset
+    Me.Field20.Left = 108 + offset
+    Me.Field26.Left = 288 + offset
+    Me.Label42.Left = 384 + offset
+    Me.Field29.Left = 414 + offset
+    Me.Label43.Left = 216 + offset
+    Me.Field31.Left = 285 + offset
+    Me.Field32.Left = 442.35 + offset
+    Me.Label44.Left = 378 + offset
+    Me.Field12.Left = 354 + offset
+    Me.Label56.Left = 264 + offset
+    Me.PrintBill.Left = 222 + offset
+    Me.ExitBillEntry.Left = 324 + offset
+    Me.Label57.Left = 773.05 + offset
+    Me.Field17.Left = 806 + offset
+    Me.Field30.Left = 165 + offset
+    Me.Field50.Left = 6 + offset
+    Me.Label58.Left = 12 + offset
+    Me.Label59.Left = 162
+    Me.Field51.Left = 204
+    Me.Label60.Left = 348 + offset
+    Me.Field52.Left = 402 + offset
+    Me.Label64.Left = 0 + offset
+    Me.Label65.Left = 192 + offset
+    Me.Label66.Left = 0 + offset
+    Me.Label68.Left = 0 + offset
+    Me.cmdCopyAddress.Left = 336 + offset
+    Me.Field57.Left = 462 + offset
+
+    ' --- Page 2 controls (design Left >= 525).
+    Me.Field33.Left = 539.95 + offset
+    Me.Label46.Left = 534 + offset
+    Me.Label47.Left = 606 + offset
+    Me.Field34.Left = 588 + offset
+    Me.Field36.Left = 588 + offset
+    Me.Field35.Left = 539.95 + offset
+    Me.Field37.Left = 539.95 + offset
+    Me.Field38.Left = 588 + offset
+    Me.Field39.Left = 539.95 + offset
+    Me.Field40.Left = 588 + offset
+    Me.Field41.Left = 539.95 + offset
+    Me.Field42.Left = 588 + offset
+    Me.Field43.Left = 539.95 + offset
+    Me.Field44.Left = 588 + offset
+    Me.Field45.Left = 539.95 + offset
+    Me.Field46.Left = 588 + offset
+    Me.Field47.Left = 539.95 + offset
+    Me.Field48.Left = 588 + offset
+    Me.btnSave34.Left = 852 + offset
+    Me.btnDelete34.Left = 888 + offset
+    Me.btnSave36.Left = 852 + offset
+    Me.btnDelete36.Left = 888 + offset
+    Me.btnSave38.Left = 852 + offset
+    Me.btnDelete38.Left = 888 + offset
+    Me.btnSave40.Left = 852 + offset
+    Me.btnDelete40.Left = 888 + offset
+    Me.btnSave42.Left = 852 + offset
+    Me.btnDelete42.Left = 888 + offset
+    Me.btnSave44.Left = 852 + offset
+    Me.btnDelete44.Left = 888 + offset
+    Me.btnSave46.Left = 852 + offset
+    Me.btnDelete46.Left = 888 + offset
+    Me.btnSave48.Left = 852 + offset
+    Me.btnDelete48.Left = 888 + offset
+    Me.Field9.Left = 943 + offset
+    Me.Label48.Left = 960 + offset
+    Me.Field10.Left = 943 + offset
+    Me.Label49.Left = 960 + offset
+    Me.Field11.Left = 943 + offset
+    Me.Label50.Left = 948 + offset
+    Me.Field16.Left = 725.2 + offset
+    Me.Field14.Left = 569.85 + offset
+    Me.Label51.Left = 540 + offset
+    Me.Field15.Left = 644.55 + offset
+    Me.Label52.Left = 617.7 + offset
+    Me.Label53.Left = 692.4 + offset
+    Me.Label61.Left = 552 + offset
+    Me.Field53.Left = 546 + offset
+    Me.Label62.Left = 804 + offset
+    Me.Field54.Left = 798 + offset
+    Me.Label63.Left = 591 + offset
+    Me.Image2.Left = 531 + offset
+    Me.Label67.Left = 534 + offset
+    Me.Label69.Left = 534 + offset
+    Me.Label71.Left = 534 + offset
+    Me.btnModify.Left = 864 + offset
+    Me.Field55.Left = 943 + offset
+    Me.Label72.Left = 960 + offset
+    Me.Label73.Left = 948 + offset
+    Me.Field56.Left = 943 + offset
+    Me.cmdModifyAddress.Left = 432 + offset
+
+    ' Shared navigation buttons - same position on both pages.
+    Me.BackHundredBtn.Left = 12
+    Me.BackTenBtn.Left = 54
+    Me.BackBtn.Left = 90
+    Me.SaveBtn.Left = 18
+    Me.CreateMultipleBillsBtn.Left = 120
+    Me.btnDelete.Left = 132
+    Me.btnLockUnlock.Left = 216
+    Me.PrintBill.Left = 222
+    Me.EmailBtn.Left = 306
+    Me.ExitBillEntry.Left = 324
+    Me.ForwardBtn.Left = 408
+    Me.ForwardTenBtn.Left = 438
+    Me.ForwardHundredBtn.Left = 474
+    Me.Field49.Left = 150
+
+    ' Keep the bottom action order the same on both pages.
+    ' Page 1 shows Forward in the last slot.
+    ' Page 2 shows Back in the last slot.
+    Me.shwPg2Btn.Left = 426
+    Me.shwPg1Btn.Left = 426
+
+    If pageNum = 1 Then
+        Me.shwPg2Btn.Visible = True
+        Me.shwPg1Btn.Visible = False
+    Else
+        Me.shwPg2Btn.Visible = False
+        Me.shwPg1Btn.Visible = True
+    End If
+        
+    Call UpdateCtrlPnlData
+    Me.Repaint
+
+    ' Move focus off the page navigation buttons so no action button
+    ' remains visually selected after switching pages.
+    Me.Field1.SetFocus
+    Me.Field1.SelStart = Len(Me.Field1.text)
+    Me.Field1.SelLength = 0
+
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.ApplyPageLayout", Err.Number, Err.Description, _
+        "Page " & pageNum)
+End Sub
+
+' --- LAST MODIFIED APRIL 26, 2026
+Private Sub RestoreAllControls()
+    On Error GoTo ErrorHandler
+
+    Dim ctrl As Control
+    For Each ctrl In Me.Controls
+        ctrl.Visible = True
+    Next ctrl
+
+    ' --- ContinueBtn and ContinueLbl revert to their design-time hidden state.
+    Me.ContinueLbl.Visible = False
+    Me.ContinueBtn.Visible = False
+    
+    If Me.Field52.Value = "Not Yet Shipped" Then
+        Me.btnLockUnlock.Visible = False
+    Else
+        Me.btnLockUnlock.Visible = True
+    End If
+    
+    ' --- Field49 stays hidden (it is a hidden data field, not a UI control).
+    Me.Field49.Visible = False
+    Me.Field57.Visible = False
+
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.RestoreAllControls", Err.Number, Err.Description, _
+        "Restoring all controls")
+End Sub
+
+' --- LAST MODIFIED APRIL 21, 2026
+Private Sub PrepareFormForNewPart(ByVal nextPart As Long, _
+                                  Optional ByVal skipLayout As Boolean = False)
+    On Error GoTo ErrorHandler
+
+    Dim fieldsToClear As Variant
+    Dim fieldNum As Variant
+
+    ' --- Set the new part number.
+    Me.Field49.Value = nextPart
+
+    '--- Clear part-specific fields.
+    fieldsToClear = Array(2, 9, 10, 11, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 55, 56)
+    For Each fieldNum In fieldsToClear
+        Me.Controls("Field" & fieldNum).Value = ""
+    Next fieldNum
+
+    '--- Default numeric skid fields for a fresh part.
+    Me.Field9.Value = 0
+    Me.Field10.Value = 0
+    Me.Field11.Value = Format(0, "0.0")
+    Me.Field55.Value = 0
+    Me.Field56.Value = 0
+    Call clearCalculator
+
+    '--- Restore controls and redraw unless caller is about to strip the form.
+    If Not skipLayout Then
+        Call RestoreAllControls
+        Call ApplyPageLayout(1)
+    End If
+
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.PrepareFormForNewPart", Err.Number, Err.Description, _
+        "Next Part " & nextPart)
+End Sub
+
+' --- LAST MODIFIED APRIL 21, 2026
+Public Sub RestoreDefaultView()
+
+    On Error GoTo ErrorHandler
+
+    Call RestoreAllControls
+    Call ApplyPageLayout(1)
+
+    Exit Sub
+
+ErrorHandler:
+    Call HandleError("UBillEntry.RestoreDefaultView", Err.Number, Err.Description, _
+                     "Restoring default view")
+End Sub
+
+' ============================================================================
+' FUNCTION FindNextBill
+' Purpose  Returns the next bill number after currentBill using Access.
+'          Uses a single SELECT TOP 1 query with a server-side WHERE clause.
+'          Handles mixed formats: numeric (982xxx) and formatted (2027-0005).
+'          Replaces the SavedBills sheet scan with a single SQL query.
+'          Date April 12, 2026
+' ============================================================================
+Private Function FindNextBill(ByVal currentBill As String) As String
+
+    On Error GoTo ErrorHandler
+
+    Dim conn       As Object
+    Dim rs         As Object
+    Dim result     As String
+    Dim cleanBill  As String
+
+    result = ""
+    cleanBill = Replace(currentBill, "'", "")
+
+    If Not DBExists Then GoTo Done
+    Set conn = GetConnection
+    If conn Is Nothing Then GoTo Done
+
+    Set rs = CreateObject("ADODB.Recordset")
+
+    '--- Return the closest bill that is chronologically NEWER than currentBill.
+    '--- Two-tier logic mirrors IsBillGreater:
+    '---   Tier 0 = formatted bills (contain "-"), Tier 1 = legacy numeric bills.
+    '---   A formatted bill is always newer than a legacy numeric bill.
+    '--- Within the same tier, a higher BillNumber string is newer.
+    '--- ORDER BY tier DESC puts same-tier results first (closest to current),
+    '--- then BillNumber ASC picks the smallest one that is still greater.
+    rs.Open "SELECT TOP 1 BillNumber FROM tblBills " & _
+            "WHERE IIF(InStr(BillNumber,'-')>0,0,1) < IIF(InStr('" & cleanBill & "','-')>0,0,1) " & _
+            "OR (IIF(InStr(BillNumber,'-')>0,0,1) = IIF(InStr('" & cleanBill & "','-')>0,0,1) " & _
+            "AND BillNumber > '" & cleanBill & "') " & _
+            "ORDER BY IIF(InStr(BillNumber,'-')>0,0,1) DESC, BillNumber ASC", _
+            conn, 0, 1    '--- adOpenForwardOnly, adLockReadOnly
+
+    If Not rs.EOF Then
+        result = CStr(rs.Fields("BillNumber").Value)
+    End If
+
+    rs.Close
+    Set rs = Nothing
+    CloseConnection conn
+
+Done:
+    FindNextBill = result
+    Exit Function
+
+ErrorHandler:
+    On Error Resume Next
+    If Not rs Is Nothing Then
+        If rs.State = 1 Then rs.Close
+        Set rs = Nothing
+    End If
+    CloseConnection conn
+    On Error GoTo 0
+    Call HandleError("UBillEntry.FindNextBill", Err.Number, Err.Description, "Current Bill: " & currentBill)
+    FindNextBill = ""
+
+End Function
+
+' ============================================================================
+' FUNCTION FindPreviousBill
+' Purpose  Returns the previous bill number before currentBill using Access.
+'          Uses a single SELECT TOP 1 query with a server-side WHERE clause.
+'          Handles mixed formats: numeric (982xxx) and formatted (2027-0005).
+'          Replaces the SavedBills sheet scan with a single SQL query.
+'          Date April 12, 2026
+' ============================================================================
+Private Function FindPreviousBill(ByVal currentBill As String) As String
+
+    On Error GoTo ErrorHandler
+
+    Dim conn       As Object
+    Dim rs         As Object
+    Dim result     As String
+    Dim cleanBill  As String
+
+    result = ""
+    cleanBill = Replace(currentBill, "'", "")
+
+    If Not DBExists Then GoTo Done
+    Set conn = GetConnection
+    If conn Is Nothing Then GoTo Done
+
+    Set rs = CreateObject("ADODB.Recordset")
+
+    '--- Return the closest bill that is chronologically OLDER than currentBill.
+    '--- Two-tier logic mirrors IsBillGreater (inverted):
+    '---   Legacy numeric bills are older than formatted bills.
+    '--- ORDER BY tier ASC puts formatted bills (tier 0) before legacy (tier 1),
+    '--- then BillNumber DESC picks the largest one that is still less than current.
+    rs.Open "SELECT TOP 1 BillNumber FROM tblBills " & _
+            "WHERE IIF(InStr(BillNumber,'-')>0,0,1) > IIF(InStr('" & cleanBill & "','-')>0,0,1) " & _
+            "OR (IIF(InStr(BillNumber,'-')>0,0,1) = IIF(InStr('" & cleanBill & "','-')>0,0,1) " & _
+            "AND BillNumber < '" & cleanBill & "') " & _
+            "ORDER BY IIF(InStr(BillNumber,'-')>0,0,1) ASC, BillNumber DESC", _
+            conn, 0, 1    '--- adOpenForwardOnly, adLockReadOnly
+
+    If Not rs.EOF Then
+        result = CStr(rs.Fields("BillNumber").Value)
+    End If
+
+    rs.Close
+    Set rs = Nothing
+    CloseConnection conn
+
+Done:
+    FindPreviousBill = result
+    Exit Function
+
+ErrorHandler:
+    On Error Resume Next
+    If Not rs Is Nothing Then
+        If rs.State = 1 Then rs.Close
+        Set rs = Nothing
+    End If
+    CloseConnection conn
+    On Error GoTo 0
+    Call HandleError("UBillEntry.FindPreviousBill", Err.Number, Err.Description, "Current Bill: " & currentBill)
+    FindPreviousBill = ""
+
+End Function
+
+' ============================================================
+' BackTenBtn_Click
+' Steps backward 10 (BillNumber, PartNumber) positions.
+' ============================================================
+Private Sub BackTenBtn_Click()
+    '--- LAST MODIFIED APRIL 12, 2026
+    '--- Steps backward 10 individual bill-part positions in Access.
+    '--- Each (BillNumber, PartNumber) pair counts as one step, so a
+    '--- 7-part bill contributes 7 steps to the counter.
+    On Error GoTo ErrorHandler
+    
+    Dim conn        As Object
+    Dim rs          As Object
+    Dim cleanBill   As String
+    Dim cleanPart   As Long
+    Dim billArr(0 To 9) As String
+    Dim partArr(0 To 9) As Long
+    Dim billCount   As Long
+    Dim targetBill  As String
+    Dim targetPart  As Long
+    
+    mSuppressCSREvent = True
+    Call DumpBillData
+    If mDumpBillHalted Then
+        mSuppressCSREvent = False
+        Call UpdateCSRFieldState
+        Exit Sub
+    End If
+    
+    If Not DBExists Then GoTo NoNav
+    
+    Set conn = GetConnection
+    If conn Is Nothing Then GoTo NoNav
+    
+    cleanBill = Replace(Trim(CStr(UBillEntry.Field1.Value)), "'", "")
+    cleanPart = CLng(val(UBillEntry.Field49.Value))
+    
+    '--- Single query: fetch up to 10 (BillNumber, PartNumber) pairs
+    '--- that come before the current position in the sort order.
+    '--- No GROUP BY needed - composite PK guarantees each row is unique.
+    '--- ORDER BY closest-older-first: tier ASC, BillNumber DESC, PartNumber DESC.
+    Set rs = CreateObject("ADODB.Recordset")
+    rs.Open "SELECT TOP 10 BillNumber, PartNumber FROM tblBills " & _
+            "WHERE IIF(InStr(BillNumber,'-')>0,0,1) > IIF(InStr('" & cleanBill & "','-')>0,0,1) " & _
+            "OR (IIF(InStr(BillNumber,'-')>0,0,1) = IIF(InStr('" & cleanBill & "','-')>0,0,1) " & _
+            "AND (BillNumber < '" & cleanBill & "' " & _
+            "OR (BillNumber = '" & cleanBill & "' AND PartNumber < " & cleanPart & "))) " & _
+            "ORDER BY IIF(InStr(BillNumber,'-')>0,0,1) ASC, BillNumber DESC, PartNumber DESC", _
+            conn, 0, 1    '--- adOpenForwardOnly, adLockReadOnly
+    
+    '--- Nothing older exists - stay on current bill.
+    If rs.EOF Then
+        rs.Close
+        Set rs = Nothing
+        GoTo CloseConn
+    End If
+    
+    '--- Load up to 10 results. Row 0 is the closest older entry.
+    billCount = 0
+    Do While Not rs.EOF And billCount <= 9
+        billArr(billCount) = CStr(rs.Fields("BillNumber").Value)
+        partArr(billCount) = CLng(rs.Fields("PartNumber").Value)
+        billCount = billCount + 1
+        rs.MoveNext
+    Loop
+    rs.Close
+    Set rs = Nothing
+    
+    CloseConnection conn
+    
+    '--- Target is the 10th step back (index 9), or the farthest available.
+    If billCount >= 10 Then
+        targetBill = billArr(9)
+        targetPart = partArr(9)
+    Else
+        targetBill = billArr(billCount - 1)
+        targetPart = partArr(billCount - 1)
+    End If
+    
+    UBillEntry.Field1.Value = targetBill
+    UBillEntry.Field49.Value = targetPart
+    Call RepopulateBillFromAccess
+    Call UpdateCtrlPnlData
+    Call CalcSuffix
+    mSuppressCSREvent = False
+    Call UpdateCSRFieldState
+    Exit Sub
+
+CloseConn:
+    On Error Resume Next
+    If Not rs Is Nothing Then
+        If rs.State = 1 Then rs.Close
+        Set rs = Nothing
+    End If
+    CloseConnection conn
+    mSuppressCSREvent = False
+    Call UpdateCSRFieldState
+    Exit Sub
+
+NoNav:
+    mSuppressCSREvent = False
+    Call UpdateCSRFieldState
+    Exit Sub
+
+ErrorHandler:
+    On Error Resume Next
+    If Not rs Is Nothing Then
+        If rs.State = 1 Then rs.Close
+        Set rs = Nothing
+    End If
+    CloseConnection conn
+    mSuppressCSREvent = False
+    On Error GoTo 0
+    Call HandleError("UBillEntry.BackTenBtn_Click", Err.Number, Err.Description, _
+         "Bill " & cleanBill & ", Part " & cleanPart)
+End Sub
+
+Private Sub btnLockUnlock_Click()
+    '--- LAST MODIFIED APRIL 26, 2026
+    On Error GoTo ErrorHandler
+
+    Dim response As VbMsgBoxResult
+    Dim currentlyLocked As Boolean
+    Dim isShipped As Boolean
+    Dim isRated As Boolean
+
+    currentlyLocked = Me.Field2.Locked
+    isShipped = (UCase(Trim(CStr(Me.Field52.Value))) <> "NOT YET SHIPPED")
+    isRated = (UCase(Trim(CStr(Me.Field57.Value))) = "TRUE" Or _
+               Trim(CStr(Me.Field57.Value)) = "1")
+
+    If currentlyLocked Then
+        If isShipped Then
+            response = MsgBox("You are about to unlock a bill that has already shipped." & vbCrLf & vbCrLf & _
+                              "Any edits made to this bill may not be reflected on the previously printed version." & vbCrLf & vbCrLf & _
+                              "Do you want to continue?", vbYesNo Or vbExclamation, "Unlock Shipped Bill")
+
+            If response = vbNo Then Exit Sub
+        End If
+
+        Call SetBillEditableFieldsLocked(False)
+
+        If isRated Then
+            Call LockRatingFields(True)
+        Else
+            Call LockRatingFields(False)
+        End If
+    Else
+        Call SetBillEditableFieldsLocked(True)
+        Call LockRatingFields(True)
+    End If
+
+    Call UpdateLockUnlockButtonState
+    Exit Sub
+
+ErrorHandler:
+    Call HandleError("UBillEntry.btnLockUnlock_Click", Err.Number, Err.Description, _
+                     "Bill " & CStr(Me.Field1.Value) & ", Part " & CStr(Me.Field49.Value))
+End Sub
+
+Private Sub btnModifyOriginAddress_Click()
+    '--- LAST MODIFIED APRIL 26, 2026
+    '--- Opens the address book for origin-address selection.
+    '--- Preloads using the current bill-owned origin fields.
+    '--- Selected address is always applied to this bill.
+    '--- User is then asked whether to also make it the default origin address.
+    On Error GoTo ErrorHandler
+
+    Dim picked As Boolean
+    Dim company As String
+    Dim addr1 As String
+    Dim addr2 As String
+    Dim addr3 As String
+    Dim city As String
+    Dim province As String
+    Dim phone As String
+    Dim ext As String
+
+    company = Trim$(Me.Field4.Value)
+    addr1 = Trim$(Me.Field5.Value)
+    addr2 = Trim$(Me.Field58.Value)
+    addr3 = Trim$(Me.Field59.Value)
+    phone = Trim$(Me.Field8.Value)
+
+    ext = ExtractOriginExt(phone)
+    phone = ExtractOriginPhone(phone)
+
+    ParseOriginCityProvince Me.Field6.Value, city, province
+
+    picked = PickOriginAddressAndApply(company, addr1, addr2, addr3, city, province, phone, ext)
+
+    If picked Then
+        Me.Repaint
+    End If
+
+    Call DisableAllCtrlPnlButtons
+    Exit Sub
+
+ErrorHandler:
+    Call HandleError("UBillEntry.btnModifyOriginAddress_Click", Err.Number, Err.Description, _
+                     "Bill " & CStr(Me.Field1.Value) & ", Part " & CStr(Me.Field49.Value))
+End Sub
+
+Private Sub Field54_Change()
+    '***LAST MODIFIED: April 25, 2026***
+    On Error GoTo ErrorHandler
+    
+    Dim cursorPos As Integer
+    Dim textLength As Integer
+    
+    ' Save cursor position
+    cursorPos = Me.Field54.SelStart
+    textLength = Len(Me.Field54.text)
+    
+    ' Convert to uppercase
+    Me.Field54.Value = UCase(Me.Field54.Value)
+    
+    ' Maintain cursor position if editing in the middle
+    If cursorPos > 0 And cursorPos < textLength Then
+        Me.Field54.SelStart = cursorPos
+        Me.Field54.SelLength = 0
+    End If
+    
+    Exit Sub
+    
+ErrorHandler:
+    Call HandleError("UBillEntry.Field54_Change", Err.Number, Err.Description, "Field54 value: " & Me.Field54.Value)
+End Sub
+
+Private Sub Field55_KeyPress(ByVal KeyAscii As MSForms.ReturnInteger)
+    '***LAST MODIFIED APRIL 21, 2026***
+    On Error GoTo ErrorHandler
+    
+    Select Case KeyAscii
+        Case 48 To 57 ' Allow numbers (0-9)
+        Case Else
+            KeyAscii = 0 ' Block all other characters
+    End Select
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field55_KeyPress", Err.Number, Err.Description, "KeyAscii: " & KeyAscii)
+End Sub
+
+Private Sub Field56_KeyPress(ByVal KeyAscii As MSForms.ReturnInteger)
+    '***LAST MODIFIED APRIL 21, 2025***
+    On Error GoTo ErrorHandler
+    
+    Select Case KeyAscii
+        Case 48 To 57 ' Allow numbers (0-9)
+        Case Else
+            KeyAscii = 0 ' Block all other characters
+    End Select
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field56_KeyPress", Err.Number, Err.Description, "KeyAscii: " & KeyAscii)
+End Sub
+
+' ============================================================
+' ForwardTenBtn_Click
+' Steps forward 10 (BillNumber, PartNumber) positions.
+' ============================================================
+Private Sub ForwardTenBtn_Click()
+    '--- LAST MODIFIED APRIL 12, 2026
+    '--- Steps forward 10 individual bill-part positions in Access.
+    '--- Each (BillNumber, PartNumber) pair counts as one step, so a
+    '--- 7-part bill contributes 7 steps to the counter.
+    On Error GoTo ErrorHandler
+    
+    Dim conn        As Object
+    Dim rs          As Object
+    Dim cleanBill   As String
+    Dim cleanPart   As Long
+    Dim billArr(0 To 9) As String
+    Dim partArr(0 To 9) As Long
+    Dim billCount   As Long
+    Dim targetBill  As String
+    Dim targetPart  As Long
+    
+    mSuppressCSREvent = True
+    Call DumpBillData
+    If mDumpBillHalted Then
+        mSuppressCSREvent = False
+        Call UpdateCSRFieldState
+        Exit Sub
+    End If
+    
+    If Not DBExists Then GoTo NoNav
+    
+    Set conn = GetConnection
+    If conn Is Nothing Then GoTo NoNav
+    
+    cleanBill = Replace(Trim(CStr(UBillEntry.Field1.Value)), "'", "")
+    cleanPart = CLng(val(UBillEntry.Field49.Value))
+    
+    '--- Single query: fetch up to 10 (BillNumber, PartNumber) pairs
+    '--- that come after the current position in the sort order.
+    '--- ORDER BY closest-newer-first: tier DESC, BillNumber ASC, PartNumber ASC.
+    Set rs = CreateObject("ADODB.Recordset")
+    rs.Open "SELECT TOP 10 BillNumber, PartNumber FROM tblBills " & _
+            "WHERE IIF(InStr(BillNumber,'-')>0,0,1) < IIF(InStr('" & cleanBill & "','-')>0,0,1) " & _
+            "OR (IIF(InStr(BillNumber,'-')>0,0,1) = IIF(InStr('" & cleanBill & "','-')>0,0,1) " & _
+            "AND (BillNumber > '" & cleanBill & "' " & _
+            "OR (BillNumber = '" & cleanBill & "' AND PartNumber > " & cleanPart & "))) " & _
+            "ORDER BY IIF(InStr(BillNumber,'-')>0,0,1) DESC, BillNumber ASC, PartNumber ASC", _
+            conn, 0, 1    '--- adOpenForwardOnly, adLockReadOnly
+    
+    '--- Nothing newer exists - stay on current bill.
+    If rs.EOF Then
+        rs.Close
+        Set rs = Nothing
+        GoTo CloseConn
+    End If
+    
+    '--- Load up to 10 results. Row 0 is the closest newer entry.
+    billCount = 0
+    Do While Not rs.EOF And billCount <= 9
+        billArr(billCount) = CStr(rs.Fields("BillNumber").Value)
+        partArr(billCount) = CLng(rs.Fields("PartNumber").Value)
+        billCount = billCount + 1
+        rs.MoveNext
+    Loop
+    rs.Close
+    Set rs = Nothing
+    
+    CloseConnection conn
+    
+    '--- Target is the 10th step forward (index 9), or the farthest available.
+    If billCount >= 10 Then
+        targetBill = billArr(9)
+        targetPart = partArr(9)
+    Else
+        targetBill = billArr(billCount - 1)
+        targetPart = partArr(billCount - 1)
+    End If
+    
+    UBillEntry.Field1.Value = targetBill
+    UBillEntry.Field49.Value = targetPart
+    Call RepopulateBillFromAccess
+    Call UpdateCtrlPnlData
+    Call CalcSuffix
+    mSuppressCSREvent = False
+    Call UpdateCSRFieldState
+    Exit Sub
+
+CloseConn:
+    On Error Resume Next
+    If Not rs Is Nothing Then
+        If rs.State = 1 Then rs.Close
+        Set rs = Nothing
+    End If
+    CloseConnection conn
+    mSuppressCSREvent = False
+    Call UpdateCSRFieldState
+    Exit Sub
+
+NoNav:
+    mSuppressCSREvent = False
+    Call UpdateCSRFieldState
+    Exit Sub
+
+ErrorHandler:
+    On Error Resume Next
+    If Not rs Is Nothing Then
+        If rs.State = 1 Then rs.Close
+        Set rs = Nothing
+    End If
+    CloseConnection conn
+    mSuppressCSREvent = False
+    On Error GoTo 0
+    Call HandleError("UBillEntry.ForwardTenBtn_Click", Err.Number, Err.Description, _
+         "Bill " & cleanBill & ", Part " & cleanPart)
+End Sub
+
+'--- SUB BackHundredBtn_Click
+'--- Purpose: Steps back up to 100 bill positions using Access.
+'---          Single query replaces 100 individual FindPreviousBill connection
+'---          cycles - eliminates the connection overhead that caused errors.
+'---          Dumps current bill first.
+'--- LAST MODIFIED APRIL 13, 2026
+'--- FIX: Replaced SELECT DISTINCT ... ORDER BY IIF(...) with GROUP BY.
+'---      Access/ACE OLEDB rejects ORDER BY on an expression not in the SELECT
+'---      list when combined with DISTINCT (error 80004005). GROUP BY deduplicates
+'---      identically and has no such restriction.
+Private Sub BackHundredBtn_Click()
+    On Error GoTo ErrorHandler
+
+    Dim conn           As Object
+    Dim rs             As Object
+    Dim rsMin          As Object
+    Dim currentBill    As String
+    Dim currentPart    As Long
+    Dim stepsRemaining As Integer
+    Dim targetBill     As String
+    Dim targetPart     As Long
+    Dim candidate      As String
+    Dim foundCurrent   As Boolean
+
+    mSuppressCSREvent = True
+    Call DumpBillData
+    If mDumpBillHalted Then
+        mSuppressCSREvent = False
+        Call UpdateCSRFieldState
+        Exit Sub
+    End If
+    
+    currentBill = UBillEntry.Field1.Value
+    currentPart = UBillEntry.Field49.Value
+    stepsRemaining = 100
+    targetBill = currentBill
+    targetPart = currentPart
+    foundCurrent = False
+
+    '--- Verify DB is accessible before opening any connections.
+    If Not DBExists Then
+        MsgBox "The BillTraks database could not be reached.", vbExclamation
+        mSuppressCSREvent = False
+        Call UpdateCSRFieldState
+        Exit Sub
+    End If
+
+    Set conn = GetConnection
+    If conn Is Nothing Then
+        MsgBox "The BillTraks database could not be reached.", vbExclamation
+        mSuppressCSREvent = False
+        Call UpdateCSRFieldState
+        Exit Sub
+    End If
+
+    '--- Single query pulls all distinct BillNumbers in backward order.
+    '--- GROUP BY replaces DISTINCT to avoid the ACE OLEDB restriction:
+    '---   "ORDER BY clause (IIf(...)) conflicts with DISTINCT" (80004005).
+    '--- GROUP BY deduplicates identically and allows expression ORDER BY.
+    Set rs = CreateObject("ADODB.Recordset")
+    rs.Open "SELECT BillNumber FROM tblBills GROUP BY BillNumber " & _
+            "ORDER BY IIF(InStr(BillNumber,'-')>0,0,1) ASC, BillNumber DESC", _
+            conn, 0, 1  '--- adOpenForwardOnly, adLockReadOnly
+
+    '--- Scan forward through the DESC-sorted list to locate currentBill.
+    Do While Not rs.EOF
+        candidate = CStr(rs.Fields("BillNumber").Value)
+        If candidate = currentBill Then
+            foundCurrent = True
+            Exit Do
+        End If
+        rs.MoveNext
+    Loop
+
+    '--- From currentBill position, advance up to 100 more steps
+    '--- which is backward in bill order because list is DESC.
+    If foundCurrent Then
+        Do While stepsRemaining > 0
+            rs.MoveNext
+            If rs.EOF Then Exit Do
+            targetBill = CStr(rs.Fields("BillNumber").Value)
+            targetPart = 1      '--- default corrected below
+            stepsRemaining = stepsRemaining - 1
+        Loop
+    End If
+
+    rs.Close
+    Set rs = Nothing
+
+    '--- If no backward movement was possible, we are at the earliest bill.
+    If targetBill = currentBill Then
+        CloseConnection conn
+        MsgBox "You have reached the earliest available bill.", vbExclamation
+        mSuppressCSREvent = False
+        Call UpdateCSRFieldState
+        Exit Sub
+    End If
+
+    '--- Resolve the actual lowest part number for targetBill.
+    Set rsMin = CreateObject("ADODB.Recordset")
+    rsMin.Open "SELECT MIN(PartNumber) AS MinPart FROM tblBills " & _
+               "WHERE BillNumber = '" & Replace(targetBill, "'", "''") & "'", _
+               conn, 0, 1  '--- adOpenForwardOnly, adLockReadOnly
+    If Not rsMin.EOF Then
+        If Not IsNull(rsMin.Fields("MinPart").Value) Then
+            targetPart = CLng(rsMin.Fields("MinPart").Value)
+        End If
+    End If
+    rsMin.Close
+    Set rsMin = Nothing
+    CloseConnection conn
+
+    UBillEntry.Field1.Value = targetBill
+    UBillEntry.Field49.Value = targetPart
+    Call RepopulateBillFromAccess
+    Call UpdateCtrlPnlData
+
+    mSuppressCSREvent = False
+    Call UpdateCSRFieldState
+    Exit Sub
+
+ErrorHandler:
+    On Error Resume Next
+    If Not rs Is Nothing Then
+        If rs.State = 1 Then rs.Close
+        Set rs = Nothing
+    End If
+    If Not rsMin Is Nothing Then
+        If rsMin.State = 1 Then rsMin.Close
+        Set rsMin = Nothing
+    End If
+    CloseConnection conn
+    mSuppressCSREvent = False
+    On Error GoTo 0
+    Call HandleError("UBillEntry.BackHundredBtn_Click", Err.Number, Err.Description, _
+                     "Current Bill " & currentBill & ", Part " & currentPart)
+End Sub
+
+'--- SUB ForwardHundredBtn_Click
+'--- Purpose: Steps forward up to 100 bill positions using Access.
+'---          Single query replaces 100 individual FindNextBill connection
+'---          cycles - eliminates the connection overhead that caused errors.
+'---          Dumps current bill first.
+'--- LAST MODIFIED APRIL 13, 2026
+'--- FIX: Replaced SELECT DISTINCT ... ORDER BY IIF(...) with GROUP BY.
+'---      ACE OLEDB rejects ORDER BY on expression not in SELECT list when
+'---      combined with DISTINCT (error 80004005). GROUP BY deduplicates
+'---      identically and has no such restriction.
+'--- FIX: Changed tier sort from ASC to DESC in ORDER BY.
+'---      IIF returns 0 for formatted bills (newer) and 1 for legacy (older).
+'---      ASC sorts formatted first - scan crosses into legacy bills and
+'---      treats them as newer, stopping at the last 982xxx.
+'---      DESC sorts legacy first (oldest to newest) so 100 forward steps
+'---      correctly cross the tier boundary into formatted bills.
+Private Sub ForwardHundredBtn_Click()
+    On Error GoTo ErrorHandler
+
+    Dim conn           As Object
+    Dim rs             As Object
+    Dim rsMin          As Object
+    Dim currentBill    As String
+    Dim currentPart    As Long
+    Dim stepsRemaining As Integer
+    Dim targetBill     As String
+    Dim targetPart     As Long
+    Dim candidate      As String
+    Dim foundCurrent   As Boolean
+
+    mSuppressCSREvent = True
+    Call DumpBillData
+    If mDumpBillHalted Then
+        mSuppressCSREvent = False
+        Call UpdateCSRFieldState
+        Exit Sub
+    End If
+
+    currentBill = UBillEntry.Field1.Value
+    currentPart = UBillEntry.Field49.Value
+    stepsRemaining = 100
+    targetBill = currentBill
+    targetPart = currentPart
+    foundCurrent = False
+
+    '--- Verify DB is accessible before opening any connections.
+    If Not DBExists Then
+        MsgBox "The BillTraks database could not be reached.", vbExclamation
+        mSuppressCSREvent = False
+        Call UpdateCSRFieldState
+        Exit Sub
+    End If
+
+    Set conn = GetConnection
+    If conn Is Nothing Then
+        MsgBox "The BillTraks database could not be reached.", vbExclamation
+        mSuppressCSREvent = False
+        Call UpdateCSRFieldState
+        Exit Sub
+    End If
+
+    '--- Single query pulls all distinct BillNumbers in forward (oldest-to-newest) order.
+    '--- GROUP BY replaces DISTINCT - avoids ACE OLEDB error 80004005.
+    '--- ORDER BY tier DESC puts legacy bills (IIF=1) before formatted (IIF=0),
+    '--- matching the chronological oldest-to-newest direction so 100 forward
+    '--- steps correctly cross from 982xxx into 202x-xxxx bills.
+    Set rs = CreateObject("ADODB.Recordset")
+    rs.Open "SELECT BillNumber FROM tblBills GROUP BY BillNumber " & _
+            "ORDER BY IIF(InStr(BillNumber,'-')>0,0,1) DESC, BillNumber ASC", _
+            conn, 0, 1  '--- adOpenForwardOnly, adLockReadOnly
+
+    '--- Scan forward through the sorted list to locate currentBill.
+    Do While Not rs.EOF
+        candidate = CStr(rs.Fields("BillNumber").Value)
+        If candidate = currentBill Then
+            foundCurrent = True
+            Exit Do
+        End If
+        rs.MoveNext
+    Loop
+
+    '--- From currentBill position, advance up to 100 more steps.
+    If foundCurrent Then
+        Do While stepsRemaining > 0
+            rs.MoveNext
+            If rs.EOF Then Exit Do
+            targetBill = CStr(rs.Fields("BillNumber").Value)
+            targetPart = 1      '--- default corrected below
+            stepsRemaining = stepsRemaining - 1
+        Loop
+    End If
+
+    rs.Close
+    Set rs = Nothing
+
+    '--- If no forward movement was possible, we are at the last bill.
+    If targetBill = currentBill Then
+        CloseConnection conn
+        MsgBox "You have reached the last available bill.", vbExclamation
+        mSuppressCSREvent = False
+        Call UpdateCSRFieldState
+        Exit Sub
+    End If
+
+    '--- Resolve the actual lowest part number for targetBill.
+    Set rsMin = CreateObject("ADODB.Recordset")
+    rsMin.Open "SELECT MIN(PartNumber) AS MinPart FROM tblBills " & _
+               "WHERE BillNumber = '" & Replace(targetBill, "'", "''") & "'", _
+               conn, 0, 1  '--- adOpenForwardOnly, adLockReadOnly
+    If Not rsMin.EOF Then
+        If Not IsNull(rsMin.Fields("MinPart").Value) Then
+            targetPart = CLng(rsMin.Fields("MinPart").Value)
+        End If
+    End If
+    rsMin.Close
+    Set rsMin = Nothing
+    CloseConnection conn
+
+    UBillEntry.Field1.Value = targetBill
+    UBillEntry.Field49.Value = targetPart
+    Call RepopulateBillFromAccess
+    Call UpdateCtrlPnlData
+
+    mSuppressCSREvent = False
+    Call UpdateCSRFieldState
+    Exit Sub
+
+ErrorHandler:
+    On Error Resume Next
+    If Not rs Is Nothing Then
+        If rs.State = 1 Then rs.Close
+        Set rs = Nothing
+    End If
+    If Not rsMin Is Nothing Then
+        If rsMin.State = 1 Then rsMin.Close
+        Set rsMin = Nothing
+    End If
+    CloseConnection conn
+    mSuppressCSREvent = False
+    On Error GoTo 0
+    Call HandleError("UBillEntry.ForwardHundredBtn_Click", Err.Number, Err.Description, _
+                     "Current Bill " & currentBill & ", Part " & currentPart)
+End Sub
+
+'===========================================================================
+' Sub:     BackBtn_Click
+' Purpose: Navigates to the previous bill or the previous part of the current
+'          bill. Dumps current bill first, then queries Access for navigation.
+'          Step 1 - look for a lower part under the same bill number.
+'          Step 2 - find the previous distinct bill number via Access.
+'          Step 3 - load the highest part of that previous bill.
+' Date:    April 12, 2026
+'===========================================================================
+Private Sub BackBtn_Click()
+
+    On Error GoTo ErrorHandler
+
+    Dim conn         As Object
+    Dim rs           As Object
+    Dim currentBill  As String
+    Dim currentPart  As Long
+    Dim previousBill As String
+    Dim previousPart As Long
+
+    mSuppressCSREvent = True
+    Call DumpBillData
+    If mDumpBillHalted Then
+        mSuppressCSREvent = False
+        Call UpdateCSRFieldState
+        Exit Sub
+    End If
+
+    currentBill = UBillEntry.Field1.Value
+    currentPart = UBillEntry.Field49.Value
+
+    '--- Step 1: Look for the highest part number that is less than
+    '---         currentPart under the same bill number in Access.
+    If DBExists() Then
+        Set conn = GetConnection()
+        If Not conn Is Nothing Then
+            Set rs = CreateObject("ADODB.Recordset")
+            rs.Open "SELECT MAX(PartNumber) AS MaxPart FROM tblBills " & _
+                    "WHERE BillNumber='" & Replace(currentBill, "'", "''") & "'" & _
+                    " AND PartNumber<" & currentPart, _
+                    conn, 0, 1   '--- adOpenForwardOnly, adLockReadOnly
+            If Not rs.EOF Then
+                If Not IsNull(rs.Fields("MaxPart").Value) Then
+                    UBillEntry.Field1.Value = currentBill
+                    UBillEntry.Field49.Value = CLng(rs.Fields("MaxPart").Value)
+                    rs.Close
+                    Set rs = Nothing
+                    CloseConnection conn
+                    Call RepopulateBillFromAccess
+                    mSuppressCSREvent = False
+                    Call UpdateCSRFieldState
+                    Exit Sub
+                End If
+            End If
+            rs.Close
+            Set rs = Nothing
+            CloseConnection conn
+        End If
+    End If
+
+    '--- Step 2: Find the previous distinct bill number via Access.
+    previousBill = FindPreviousBill(currentBill)
+
+    If previousBill = "" Then
+        MsgBox "No previous bill exists.", vbExclamation
+        mSuppressCSREvent = False
+        Call UpdateCSRFieldState
+        Exit Sub
+    End If
+
+    '--- Step 3: Load the highest part number for the previous bill.
+    previousPart = 0
+    If DBExists() Then
+        Set conn = GetConnection()
+        If Not conn Is Nothing Then
+            Set rs = CreateObject("ADODB.Recordset")
+            rs.Open "SELECT MAX(PartNumber) AS MaxPart FROM tblBills " & _
+                    "WHERE BillNumber='" & Replace(previousBill, "'", "''") & "'", _
+                    conn, 0, 1   '--- adOpenForwardOnly, adLockReadOnly
+            If Not rs.EOF Then
+                If Not IsNull(rs.Fields("MaxPart").Value) Then
+                    previousPart = CLng(rs.Fields("MaxPart").Value)
+                End If
+            End If
+            rs.Close
+            Set rs = Nothing
+            CloseConnection conn
+        End If
+    End If
+
+    If previousPart > 0 Then
+        UBillEntry.Field1.Value = previousBill
+        UBillEntry.Field49.Value = previousPart
+        Call RepopulateBillFromAccess
+        Call UpdateCtrlPnlData
+    Else
+        MsgBox "No parts found for the previous bill.", vbExclamation
+    End If
+
+    mSuppressCSREvent = False
+    Call UpdateCSRFieldState
+    Exit Sub
+
+ErrorHandler:
+    On Error Resume Next
+    If Not rs Is Nothing Then
+        If rs.State = 1 Then rs.Close
+        Set rs = Nothing
+    End If
+    CloseConnection conn
+    On Error GoTo 0
+    Call HandleError("UBillEntry.BackBtnClick", Err.Number, Err.Description, _
+                     "Current Bill: " & currentBill & ", Part: " & currentPart)
+
+End Sub
+
+
+'===========================================================================
+' Sub:     ForwardBtn_Click
+' Purpose: Navigates to the next bill or the next part of the current bill.
+'          Dumps current bill first, then queries Access for navigation.
+'          Step 1 - look for a higher part under the same bill number.
+'          Step 2 - find the next distinct bill number via Access.
+'          Step 3 - load the lowest part of that next bill.
+' Date:    April 12, 2026
+'===========================================================================
+Private Sub ForwardBtn_Click()
+
+    On Error GoTo ErrorHandler
+
+    Dim conn        As Object
+    Dim rs          As Object
+    Dim currentBill As String
+    Dim currentPart As Long
+    Dim nextBill    As String
+    Dim nextPart    As Long
+
+    mSuppressCSREvent = True
+    Call DumpBillData
+    If mDumpBillHalted Then
+        mSuppressCSREvent = False
+        Call UpdateCSRFieldState
+        Exit Sub
+    End If
+    
+    currentBill = UBillEntry.Field1.Value
+    currentPart = UBillEntry.Field49.Value
+
+    '--- Step 1: Look for the lowest part number greater than currentPart
+    '---         under the same bill number in Access.
+    If DBExists() Then
+        Set conn = GetConnection()
+        If Not conn Is Nothing Then
+            Set rs = CreateObject("ADODB.Recordset")
+            rs.Open "SELECT MIN(PartNumber) AS MinPart FROM tblBills " & _
+                    "WHERE BillNumber='" & Replace(currentBill, "'", "''") & "'" & _
+                    " AND PartNumber>" & currentPart, _
+                    conn, 0, 1   '--- adOpenForwardOnly, adLockReadOnly
+            If Not rs.EOF Then
+                If Not IsNull(rs.Fields("MinPart").Value) Then
+                    UBillEntry.Field1.Value = currentBill
+                    UBillEntry.Field49.Value = CLng(rs.Fields("MinPart").Value)
+                    rs.Close
+                    Set rs = Nothing
+                    CloseConnection conn
+                    Call RepopulateBillFromAccess
+                    mSuppressCSREvent = False
+                    Call UpdateCSRFieldState
+                    Exit Sub
+                End If
+            End If
+            rs.Close
+            Set rs = Nothing
+            CloseConnection conn
+        End If
+    End If
+
+    '--- Step 2: Find the next distinct bill number via Access.
+    nextBill = FindNextBill(currentBill)
+
+    If nextBill = "" Then
+        MsgBox "No more bills to navigate forward to.", vbExclamation
+        mSuppressCSREvent = False
+        Call UpdateCSRFieldState
+        Exit Sub
+    End If
+
+    '--- Step 3: Load the lowest part number for the next bill.
+    nextPart = 0
+    If DBExists() Then
+        Set conn = GetConnection()
+        If Not conn Is Nothing Then
+            Set rs = CreateObject("ADODB.Recordset")
+            rs.Open "SELECT MIN(PartNumber) AS MinPart FROM tblBills " & _
+                    "WHERE BillNumber='" & Replace(nextBill, "'", "''") & "'", _
+                    conn, 0, 1   '--- adOpenForwardOnly, adLockReadOnly
+            If Not rs.EOF Then
+                If Not IsNull(rs.Fields("MinPart").Value) Then
+                    nextPart = CLng(rs.Fields("MinPart").Value)
+                End If
+            End If
+            rs.Close
+            Set rs = Nothing
+            CloseConnection conn
+        End If
+    End If
+
+    If nextPart > 0 Then
+        UBillEntry.Field1.Value = nextBill
+        UBillEntry.Field49.Value = nextPart
+        Call RepopulateBillFromAccess
+        Call UpdateCtrlPnlData
+    Else
+        MsgBox "No parts found for the next bill.", vbExclamation
+    End If
+
+    mSuppressCSREvent = False
+    Call UpdateCSRFieldState
+    Exit Sub
+
+ErrorHandler:
+    On Error Resume Next
+    If Not rs Is Nothing Then
+        If rs.State = 1 Then rs.Close
+        Set rs = Nothing
+    End If
+    CloseConnection conn
+    On Error GoTo 0
+    Call HandleError("UBillEntry.ForwardBtnClick", Err.Number, Err.Description, _
+                     "Current Bill: " & currentBill & ", Part: " & currentPart)
+
+End Sub
+
+Private Sub cmdCopyAddress_Click()
+    Dim lines As Collection, addr As String
+    Dim city As String, provFull As String, provCode As String, postal As String
+    Dim phoneLine As String
+
+    Set lines = New Collection
+
+    ' Build the lines (same logic as before)…
+    AddLine lines, Clean(Field21.Value)
+    AddLine lines, Clean(Field22.Value)
+    AddLine lines, Clean(Field23.Value)
+    AddLine lines, Clean(Field24.Value)
+
+    city = UCase$(Clean(Field25.Value))
+    provFull = Clean(IIf(Len(Field26.text) > 0, Field26.text, Field26.Value))
+    provCode = Clean(GetProvinceCode(provFull))
+    postal = NormalizePostalCode(Clean(Field18.Value))
+
+    If (Len(city) > 0) Or (Len(provCode) > 0) Or (Len(postal) > 0) Then
+        Dim cityLine As String
+        cityLine = city
+        If Len(city) > 0 And Len(provCode) > 0 Then
+            cityLine = cityLine & ", " & provCode
+        ElseIf Len(provCode) > 0 Then
+            cityLine = cityLine & IIf(Len(city) > 0, ", ", "") & provCode
+        End If
+        If Len(postal) > 0 Then cityLine = Trim$(cityLine & " " & postal)
+        AddLine lines, cityLine
+    End If
+
+    AddLine lines, BuildAttn(Clean(Field27.Value))
+    phoneLine = BuildPhone(Clean(Field28.Value), Clean(Field29.Value))
+    AddLine lines, phoneLine
+
+    ' LF-only for tight single spacing
+    addr = JoinCollection(lines, vbLf)
+
+    ' Optional: keep a copy in your very hidden sheet
+    With CodeData.Range("BA1")
+        .NumberFormat = "@"
+        .Value = addr
+    End With
+
+    ' Persisting clipboard: use API instead of Range.Copy
+    SetClipboardText addr
+
+    MsgBox "Address copied to clipboard:" & vbCrLf & vbCrLf & addr, _
+           vbInformation, "Copy Address"
+End Sub
+
+Private Sub Field30_Click()
+    '***LAST MODIFIED NOVEMBER 10 2025***
+    ' Handles CSR checkbox state changes
+    ' Locks/unlocks Field31 (CSR Number) and Field32 (Original S/O Number)
+    ' Warns user if unchecking when data exists (only when user manually clicks)
+    
+    On Error GoTo ErrorHandler
+    
+    Dim userResponse As VbMsgBoxResult
+    Dim hasData As Boolean
+    
+    ' **NEW: Skip event if suppression flag is set (during bill navigation)**
+    If mSuppressCSREvent Then Exit Sub
+    
+    ' Check if either field has data
+    hasData = (Len(Trim(Field31.Value)) > 0 Or Len(Trim(Field32.Value)) > 0)
+    
+    If Field30.Value = True Then
+        ' **CHECKED: Enable and unlock fields**
+        Field31.Enabled = True
+        Field31.Locked = False
+        Field31.BackColor = &H80000005  ' White
+        
+        Field32.Enabled = True
+        Field32.Locked = False
+        Field32.BackColor = &H80000005  ' White
+        
+    Else
+        ' **UNCHECKED: Warn if data exists, then lock and clear**
+        If hasData Then
+            userResponse = MsgBox( _
+                "Unchecking this box will clear the CSR Number and Original S/O Number." & vbCrLf & vbCrLf & _
+                "Do you want to continue?", _
+                vbYesNo + vbExclamation, _
+                "Clear CSR Data?")
+            
+            If userResponse = vbNo Then
+                ' User clicked NO - recheck the box and exit
+                Field30.Value = True
+                Exit Sub
+            End If
+        End If
+        
+        ' Clear and lock fields
+        Field31.Value = ""
+        Field31.Enabled = False
+        Field31.Locked = True
+        Field31.BackColor = &H8000000F  ' Gray
+        
+        Field32.Value = ""
+        Field32.Enabled = False
+        Field32.Locked = True
+        Field32.BackColor = &H8000000F  ' Gray
+    End If
+    
+    Exit Sub
+    
+ErrorHandler:
+    Call HandleError("UBillEntry.Field30_Click", Err.Number, Err.Description, _
+        "CSR Checkbox State: " & Field30.Value)
+End Sub
+
+Public Sub UpdateCSRFieldState()
+    '***LAST MODIFIED NOVEMBER 10 2025***
+    ' Updates CSR field lock/unlock state based on checkbox
+    ' Called during bill load to avoid triggering warning MsgBox
+    
+    On Error Resume Next
+    
+    If Field30.Value = False Then
+        Field31.Enabled = False
+        Field31.Locked = True
+        Field31.BackColor = &H8000000F  ' Gray
+        
+        Field32.Enabled = False
+        Field32.Locked = True
+        Field32.BackColor = &H8000000F  ' Gray
+    Else
+        Field31.Enabled = True
+        Field31.Locked = False
+        Field31.BackColor = &H80000005  ' White
+        
+        Field32.Enabled = True
+        Field32.Locked = False
+        Field32.BackColor = &H80000005  ' White
+    End If
+End Sub
+
+
+
+Private Sub btnDelete_Click()
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Dim billNumber As String
+    Dim soNumber As String
+    Dim response As VbMsgBoxResult
+    
+    ' Dump current form data
+    Call DumpBillData
+    
+    ' Get bill and SO numbers from the form
+    billNumber = CStr(Me.Field1.Value)
+    soNumber = CStr(Me.Field2.Value)
+    
+    ' Confirm deletion with the user
+    response = MsgBox("Bill Number: " & billNumber & " -- Sales Order Number: " & soNumber & _
+                      " has been selected. Do you wish to delete this bill?", _
+                      vbYesNo + vbQuestion, "Confirmation")
+    
+    If response = vbYes Then
+        ' Call the deletion logic
+        Call FindDeleteBill(billNumber, soNumber)
+        
+        ' Refresh dashboard data
+        Call UpdateCtrlPnlData
+        
+        ' Navigate to the appropriate previous entry
+        If MultipleBillsDeleted Then
+            Call GoToPreviousValidBill(billNumber)
+        Else
+            Call BackBtn_SkipDump
+        End If
+    Else
+        MsgBox "Cancelled. This bill will not be deleted.", vbInformation
+    End If
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.btnDelete_Click", Err.Number, Err.Description, "Bill: " & billNumber & ", SO: " & soNumber)
+End Sub
+
+Private Sub cmdModifyAddress_Click()
+    '--- LAST MODIFIED APRIL 22, 2026
+    '--- FIX 1 Added preserve-or-rerate logic for address changes on rated bills.
+    '--- FIX 2 Only a CITY change on a previously rated bill triggers the rerate prompt.
+    '--- FIX 3 If the user chooses NO to rerate, the original address is restored.
+    '--- FIX 4 If Field57 is FALSE, address changes continue without rerate logic.
+    '--- FIX 5 If the address changes but the city does not, the new address is kept
+    '--- without forcing a rerate.
+    '--- FIX 6 Address rerate now has its own direct flow and no longer hijacks
+    '--- the skid-dimension modify mode.
+    '--- FIX 7 If the user chooses YES to rerate from an address change, the
+    '--- current rated bill is saved first so the original package can be restored
+    '--- if no new rate is ever committed.
+    '--- FIX 8 Sets an explicit address-rerate rollback flag so closing URates
+    '--- with the X silently restores the original locked bill.
+    '--- FIX 9 Require a valid Sales Order before address modification begins.
+    '--- If blank, EnsureSONumber inserts N/A, saves the bill, and stops here
+    '--- so the user can confirm or replace the Sales Order before rerating.
+    
+    On Error GoTo ErrorHandler
+    
+    Call ClearPendingAddressRerateOriginalAddress
+    
+    If Not EnsureSONumber Then Exit Sub
+    
+    '--- Get ALL 13 address fields.
+    Dim postal As String, company As String, addr1 As String, addr2 As String, addr3 As String
+    Dim city As String, province As String, contact As String, phone As String, ext As String, notes As String
+    Dim tailgate As Boolean, appt As Boolean
+
+    '--- Preserve original values so they can be restored if rerate is declined.
+    Dim origPostal As String, origCompany As String, origAddr1 As String, origAddr2 As String, origAddr3 As String
+    Dim origCity As String, origProvince As String, origContact As String, origPhone As String, origExt As String, origNotes As String
+    Dim origTailgate As Boolean, origAppt As Boolean
+
+    Dim picked As Boolean
+    Dim isOriginallyRated As Boolean
+    Dim userResponse As VbMsgBoxResult
+    Dim cityChanged As Boolean
+
+    postal = Trim$(CStr(Me.Field18.Value))
+    tailgate = CBool(Me.Field19.Value)
+    appt = CBool(Me.Field20.Value)
+    company = Trim$(CStr(Me.Field21.Value))
+    addr1 = Trim$(CStr(Me.Field22.Value))
+    addr2 = Trim$(CStr(Me.Field23.Value))
+    addr3 = Trim$(CStr(Me.Field24.Value))
+    city = Trim$(CStr(Me.Field25.Value))
+    province = Trim$(CStr(Me.Field26.Value))
+    contact = Trim$(CStr(Me.Field27.Value))
+    phone = Trim$(CStr(Me.Field28.Value))
+    ext = Trim$(CStr(Me.Field29.Value))
+    notes = Trim$(CStr(Me.Field50.Value))
+
+    origPostal = postal
+    origCompany = company
+    origAddr1 = addr1
+    origAddr2 = addr2
+    origAddr3 = addr3
+    origCity = city
+    origProvince = province
+    origContact = contact
+    origPhone = phone
+    origExt = ext
+    origNotes = notes
+    origTailgate = tailgate
+    origAppt = appt
+
+    mAddrRerateOrigPostal = origPostal
+    mAddrRerateOrigCompany = origCompany
+    mAddrRerateOrigAddr1 = origAddr1
+    mAddrRerateOrigAddr2 = origAddr2
+    mAddrRerateOrigAddr3 = origAddr3
+    mAddrRerateOrigCity = origCity
+    mAddrRerateOrigProvince = origProvince
+    mAddrRerateOrigContact = origContact
+    mAddrRerateOrigPhone = origPhone
+    mAddrRerateOrigExt = origExt
+    mAddrRerateOrigNotes = origNotes
+    mAddrRerateOrigTailgate = origTailgate
+    mAddrRerateOrigAppt = origAppt
+
+    isOriginallyRated = (UCase$(Trim$(CStr(Me.Field57.Value))) = "TRUE" Or UCase$(Trim$(CStr(Me.Field57.Value))) = "1")
+
+    '--- Default to no address-rerate rollback pending.
+    Me.Tag = ""
+
+    '--- Unlock temporarily.
+    Call LockBOLAddressFields(False)
+
+    '--- Launch address picker WITH all 13 fields for exact matching.
+    picked = PickAddressAndApply(postal, company, addr1, addr2, addr3, city, province, contact, phone, ext, notes, tailgate, appt)
+
+    If picked Then
+        cityChanged = (UCase$(Trim$(origCity)) <> UCase$(Trim$(Me.Field25.Value)))
+
+        '--- Rated bill + city change = rate package may have changed.
+        If isOriginallyRated And cityChanged Then
+            userResponse = MsgBox("The destination city has changed on a previously rated bill. This may change the rates. Do you want to recalculate?", _
+                                  vbYesNo Or vbQuestion, "Address Change Requires Re-Rate")
+
+            If userResponse = vbYes Then
+                '--- Save the currently rated bill now so the original package
+                '--- exists in Access before any address/rate changes are committed.
+                Call DumpBillData
+                If mDumpBillHalted Then
+                    Call RestorePendingAddressRerateOriginalAddress
+                    Call LockBOLAddressFields(True)
+                    Call DisableAllCtrlPnlButtons
+                    Exit Sub
+                End If
+
+                '--- Preserve original rated-state marker so it can be restored
+                '--- if no new rate is selected.
+                Me.Field57.Tag = CStr(Me.Field57.Value)
+
+                '--- Mark this as a special address-rerate session.
+                '--- If URates is closed with the X before Create Bill is used,
+                '--- URates will silently restore the original bill from Access.
+                Me.Tag = "ADDRESS_RERATE_PENDING"
+
+                '--- The address on the form is now the newly selected destination.
+                '--- Clear the current rated marker until a new rate is actually chosen.
+                Me.Field57.Value = ""
+                Call LockRatingFields(False)
+                Call ResetRateVariables
+
+                '--- Rate using the EXISTING skid package already on the bill.
+                selectedProv = GetProvinceCode(Me.Field26.Value)
+                selectedCity = Me.Field25.Value
+
+                Set gActiveParent = UBillEntry
+                citySelect = True
+                Call ProcessData
+                citySelect = False
+                Call LockBOLAddressFields(True)
+                Call DisableAllCtrlPnlButtons
+                Exit Sub
+            Else
+                '--- User declined rerate - restore the original address completely.
+                Call RestorePendingAddressRerateOriginalAddress
+                Call ClearPendingAddressRerateOriginalAddress
+                Me.Tag = ""
+            End If
+        End If
+
+        '--- Applied new selection, already re-locked below.
+    Else
+        '--- User canceled, leave the original address in place.
+        Me.Tag = ""
+    End If
+
+    Call LockBOLAddressFields(True)
+    Call DisableAllCtrlPnlButtons
+
+    Exit Sub
+
+ErrorHandler:
+    Call HandleError("UBillEntry.cmdModifyAddress_Click", Err.Number, Err.Description, "Modifying address")
+
+End Sub
+
+Public Sub ClearPendingAddressRerateOriginalAddress()
+    '--- LAST MODIFIED APRIL 23, 2026
+    On Error GoTo ErrorHandler
+
+    mAddrRerateOrigPostal = ""
+    mAddrRerateOrigCompany = ""
+    mAddrRerateOrigAddr1 = ""
+    mAddrRerateOrigAddr2 = ""
+    mAddrRerateOrigAddr3 = ""
+    mAddrRerateOrigCity = ""
+    mAddrRerateOrigProvince = ""
+    mAddrRerateOrigContact = ""
+    mAddrRerateOrigPhone = ""
+    mAddrRerateOrigExt = ""
+    mAddrRerateOrigNotes = ""
+    mAddrRerateOrigTailgate = False
+    mAddrRerateOrigAppt = False
+
+    Exit Sub
+
+ErrorHandler:
+    Call HandleError("UBillEntry.ClearPendingAddressRerateOriginalAddress", Err.Number, Err.Description, "Clearing pending address rerate original address")
+End Sub
+
+Private Sub Field55_Exit(ByVal Cancel As MSForms.ReturnBoolean)
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    If IsNumeric(Me.Field55.Value) And Me.Field55.Value <> "" Then
+        Me.Field55.Value = CLng(Me.Field55.Value) ' Force whole number
+    ElseIf Me.Field55.Value = "" Then
+        Me.Field55.Value = "0" ' Leave blank if empty
+    Else
+        MsgBox "Please enter a whole number.", vbExclamation
+        Cancel = True ' Prevent leaving the field until input is corrected
+    End If
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field55_Exit", Err.Number, Err.Description, "Field55 value: " & Me.Field55.Value)
+End Sub
+
+Private Sub Field56_Exit(ByVal Cancel As MSForms.ReturnBoolean)
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    If IsNumeric(Me.Field56.Value) And Me.Field56.Value <> "" Then
+        Me.Field56.Value = CLng(Me.Field56.Value) ' Force whole number
+    ElseIf Me.Field56.Value = "" Then
+        Me.Field56.Value = "0" ' Leave blank if empty
+    Else
+        MsgBox "Please enter a whole number.", vbExclamation
+        Cancel = True ' Prevent leaving the field until input is corrected
+    End If
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field56_Exit", Err.Number, Err.Description, "Field56 value: " & Me.Field56.Value)
+End Sub
+
+Private Sub btnModify_Click()
+    '--- LAST MODIFIED APRIL 22, 2026
+    '--- FIX 1 Save the current rated bill before entering modify mode so
+    '--- there is always a database version available to restore if the
+    '--- user chooses not to recalculate.
+    '--- FIX 2 Reload the just-saved bill from Access before entering skid
+    '--- input mode so CtrlPnl and the form are synced to the saved package.
+    '--- FIX 3 Preserved the original rated-state marker in Field57.Tag so
+    '--- the no-recalculate path can restore lock state correctly.
+
+    On Error GoTo ErrorHandler
+
+    Dim response As VbMsgBoxResult
+
+    '--- Retrieve the current bill number and part number from UBillEntry.
+    ReOpenBillNumber = UBillEntry.Field1.Value
+    ReOpenPartNumber = UBillEntry.Field49.Value
+
+    '--- Ask user to confirm modifying weights/dimensions.
+    response = MsgBox("Do you want to modify the weights and dimensions of this order and get updated rates for Bill Number " & ReOpenBillNumber & "?", vbYesNo + vbQuestion, "Modify Bill Weights/Dimensions/Rates")
+    If response = vbNo Then Exit Sub
+
+    '--- Preserve the current rated-state marker so it can be restored if
+    '--- the user chooses not to recalculate after making skid changes.
+    Me.Field57.Tag = CStr(Me.Field57.Value)
+
+    '--- Save the current bill now so the original rated package exists in
+    '--- Access before any skid edits are made.
+    Call DumpBillData
+    If mDumpBillHalted Then Exit Sub
+
+    '--- Refresh from Access so the form and CtrlPnl both reflect the exact
+    '--- saved state that will be restored if the user declines rerating.
+    Call RepopulateBillFromAccess
+
+    '--- Enter modify mode - existing rated/calculated values can now be edited/rebuilt.
+    Call LockRatingFields(False)
+
+    '--- Clear the single hidden rated-state marker so the bill is treated
+    '--- as unrated until new rates are selected and written back.
+    Me.Field57.Value = ""
+    Call ResetRateVariables
+
+    '--- Enter the skid-dimension input mode.
+    Call EnterSkidDimensionInputMode
+
+    Exit Sub
+
+ErrorHandler:
+    Call HandleError("UBillEntry.btnModify_Click", Err.Number, Err.Description, "Bill " & ReOpenBillNumber & ", Part " & ReOpenPartNumber)
+
+End Sub
+Private Sub CreateMultipleBillsBtn_Click()
+    ' --- LAST MODIFIED APRIL 26, 2026
+    On Error GoTo ErrorHandler
+
+    Dim response As VbMsgBoxResult
+    Dim currentBill As String
+    Dim currentPart As Long
+    Dim nextPart As Long
+    Dim conn As Object
+    Dim rs As Object
+
+    '--- Retrieve the current bill number and part number from UBillEntry.
+    currentBill = UBillEntry.Field1.Value
+    currentPart = UBillEntry.Field49.Value
+
+    '--- Multi-bill mode requires a valid Sales Order value before entry.
+    '--- If blank, insert N/A now and stop so the user can review it first.
+    If Len(Trim(Me.Field2.Value)) = 0 Then
+        MsgBox "No Sales Order number has been entered." & vbCrLf & vbCrLf & _
+               "N/A has been inserted as the Sales Order number and the bill has been saved." & vbCrLf & _
+               "Please confirm or change the Sales Order number before creating another order under this bill.", _
+               vbExclamation, "Missing Sales Order Number"
+
+        Me.Field2.Value = "N/A"
+        Call DumpBillData
+        Exit Sub
+    End If
+
+    '--- Ask user to confirm creating a new bill part.
+    response = MsgBox("Do you want to create a new order under Bill Number " & currentBill & "?", vbYesNo + vbQuestion, "Create New Order")
+    If response = vbNo Then Exit Sub
+
+    ' --- Query Access for the actual MAX part number for this bill so we always
+    ' --- append correctly regardless of which part the user is currently viewing.
+    nextPart = currentPart  ' fallback - improved below
+    If DBExists Then
+        Set conn = GetConnection
+        If Not conn Is Nothing Then
+            Set rs = CreateObject("ADODB.Recordset")
+            rs.Open "SELECT MAX(PartNumber) AS MaxPart FROM tblBills WHERE BillNumber = '" & _
+                    Replace(currentBill, "'", "''") & "'", conn, 0, 1  ' adOpenForwardOnly, adLockReadOnly
+            If Not rs.EOF Then
+                If Not IsNull(rs.Fields("MaxPart").Value) Then
+                    nextPart = CLng(rs.Fields("MaxPart").Value)
+                End If
+            End If
+            rs.Close
+            Set rs = Nothing
+            CloseConnection conn
+        End If
+    End If
+
+    ' --- Increment from the true MAX, not from whatever part is on screen.
+    nextPart = nextPart + 1
+
+    ' Preserve the source part rated-state marker so the new-part
+    ' continue flow knows whether skid data must be discarded if
+    ' the user declines recalculation.
+    Me.Field57.Tag = CStr(Me.Field57.Value)
+
+    ' Reset all rate calculation variables.
+    Call ResetRateVariables
+    isMultiple = True
+
+    ' Save/dump the current bill data.
+    Call DumpBillData
+
+    ' --- Clear calculator values.
+    Call clearCalculator
+
+    '--- Clear part fields and set new part number without redrawing.
+    '--- The form is about to enter strip mode immediately after this.
+    Call PrepareFormForNewPart(nextPart, True)
+
+    '--- Enter the skid-dimension input mode.
+    Call EnterSkidDimensionInputMode
+
+    Exit Sub
+ErrorHandler:
+    On Error Resume Next
+    If Not rs Is Nothing Then
+        If rs.State = 1 Then rs.Close
+        Set rs = Nothing
+    End If
+    CloseConnection conn
+    On Error GoTo 0
+    Call HandleError("UBillEntry.CreateMultipleBillsBtn_Click", Err.Number, Err.Description, _
+        "Bill " & currentBill & ", Current Part " & currentPart)
+End Sub
+
+Public Sub EnterSkidDimensionInputMode()
+    '--- LAST MODIFIED APRIL 17, 2026
+    '--- Added: CtrlPnl.Activate + Range("A4").Select after stripping the form.
+    '--- Added: SetForegroundWindow API call to bring Excel in front of the form.
+    On Error GoTo ErrorHandler
+
+    Dim ctrl     As Control
+    Dim frmWidth As Single
+    Dim frmHeight As Single
+
+    '--- Retrieve UserForm dimensions.
+    frmWidth = Me.width
+    frmHeight = Me.height
+
+    '--- Hide all controls except ContinueBtn and ContinueLbl.
+    For Each ctrl In Me.Controls
+        If ctrl.Name <> "ContinueBtn" And ctrl.Name <> "ContinueLbl" Then
+            ctrl.Visible = False
+        End If
+    Next ctrl
+
+    '--- Configure and position ContinueLbl.
+    With Me.ContinueLbl
+        .Caption = "You can now input weights and dimensions for any skids that are a " & _
+                      "part of the new order. When you are done press CONTINUE to edit the new order."
+        .Font.Name = "Tahoma"
+        .Font.Size = 9
+        .Font.Bold = True
+        .ForeColor = &H808000
+        .TextAlign = fmTextAlignCenter
+        .Visible = True
+        .WordWrap = True
+        .width = 250
+        .AutoSize = True
+        .Left = (frmWidth - .width) / 2
+        .Top = (frmHeight - .height) / 2.3
+    End With
+
+    '--- Configure and position ContinueBtn.
+    With Me.ContinueBtn
+        .Caption = "CONTINUE"
+        .Font.Name = "Tahoma"
+        .Font.Size = 9
+        .Font.Bold = True
+        .height = 30
+        .width = 78
+        .Visible = True
+        .Left = (frmWidth - .width) / 2
+        .Top = Me.ContinueLbl.Top + Me.ContinueLbl.height + 10
+    End With
+
+    Call DisableAllCtrlPnlButtons
+
+    '--- Select CtrlPnl A4 and force Excel's window to the foreground
+    '--- so the workbook sits in front of the stripped form.
+    CtrlPnl.Activate
+    CtrlPnl.Range("A4").Select
+    AppActivate Application.Caption
+    SetForegroundWindow FindWindow("XLMAIN", Application.Caption)
+
+    Exit Sub
+
+ErrorHandler:
+    Call HandleError("UBillEntry.EnterSkidDimensionInputMode", Err.Number, Err.Description, _
+                     "Entering skid dimension input mode")
+End Sub
+
+Private Sub ContinueBtn_Click()
+    '--- LAST MODIFIED APRIL 26, 2026
+    '--- FIX 1 Kept the form stripped during modify/re-rate flow.
+    '--- FIX 2 Added real city/province validation in MODIFY path.
+    '--- FIX 3 Validation now confirms the original city exists in CodeData
+    '--- and that the original province matches one of the province choices
+    '--- for that city before allowing ProcessData to run.
+    '--- FIX 4 If city/province is not rateable, user is notified and remains
+    '--- in skid modify mode so they can continue as-is or change address.
+    '--- FIX 5 Preserves original rated bill integrity when user chooses NO
+    '--- to recalculate during modify flow by restoring the saved bill data.
+    '--- FIX 6 Removed the NO-recalculate clearing behavior that wiped weight,
+    '--- skid, and volume fields even though the prior rate was being kept.
+
+    On Error GoTo ErrorHandler
+
+    Dim userResponse As VbMsgBoxResult
+    Dim ctrl As Control
+    Dim cityToCheck As String
+    Dim provToCheck As String
+    Dim cityFound As Boolean
+    Dim provinceMatchFound As Boolean
+    Dim firstAddr As String
+    Dim foundCell As Range
+    Dim firstFoundRow As Long
+    Dim prov1 As String
+    Dim prov2 As String
+
+    '--- Update date field.
+    Me.Field3.Value = Format(Date, "mmmm d, yyyy")
+
+    '--- Pull skid totals from calculator into the form.
+    With CtrlPnl
+        If UCase(Trim(UBillEntry.Field13.Value)) = "PUROLATOR" Then
+            Me.Field9.Value = 0
+            Me.Field55.Value = .Range("E26").Value
+        Else
+            Me.Field9.Value = .Range("E26").Value
+        End If
+
+        Me.Field10.Value = .Range("A24").Value
+        Me.Field11.Value = .Range("C24").Value
+    End With
+
+    If isMultiple Then
+
+        '----------------------------------------------------------------------
+        '--- NEW PART path
+        '----------------------------------------------------------------------
+
+                If CtrlPnl.Cells(24, 1).Value > 0 Then
+            ' Ask while the form is still in stripped-down mode.
+            userResponse = MsgBox("With changes to weights, dimensions and skid counts your rates may have changed. Do you want to recalculate?", vbYesNo)
+            If userResponse = vbYes Then
+                ' Commit new part to DB NOW so calculateAmt query finds it.
+                Call DumpBillData
+                selectedProv = GetProvinceCode(UBillEntry.Field26.Value)
+                selectedCity = UBillEntry.Field25.Value
+
+                ' Stay stripped - ProcessData will show URates on top.
+                ' Form will be fully restored in URates.CreateBillBtnClick
+                ' after the user picks a rate or dismisses URates.
+                Call ProcessData
+                Exit Sub
+            Else
+                ' User entered skid data but declined recalculation.
+                ' If the source bill part was originally rated, discard the
+                ' entered skid data so it is not applied without a rerate.
+                ' If the source bill part was originally not rated, keep the
+                ' entered skid data and allow the new part to remain unrated.
+                If UCase(Trim(CStr(Me.Field57.Tag))) = "TRUE" Or Trim(CStr(Me.Field57.Tag)) = "1" Then
+                    Me.Field9.Value = 0
+                    Me.Field10.Value = 0
+                    Me.Field11.Value = Format(0, "0.0")
+                    Me.Field55.Value = 0
+                    Me.Field56.Value = 0
+                    Call clearCalculator
+                    Call DumpBillData
+                    MsgBox "You chose not to recalculate. The skid data entered for this new order has been cleared, and the order was added without skid data.", vbInformation, "Skid Data Cleared"
+                Else
+                    Me.Field57.Value = Me.Field57.Tag
+                    Call DumpBillData
+                End If
+
+                isMultiple = False
+                Call RestoreDefaultView
+                Me.Field57.Tag = ""
+                Exit Sub
+            End If
+        End If
+
+        ' No skid data was entered.
+        ' No recalculation is a valid choice here, so save the new part
+        ' without skid data and without showing any warning.
+        Me.Field57.Value = Me.Field57.Tag
+        Call DumpBillData
+        isMultiple = False
+        Call RestoreDefaultView
+        Me.Field57.Tag = ""
+        
+    Else
+
+        '----------------------------------------------------------------------
+        '--- MODIFY EXISTING path
+        '----------------------------------------------------------------------
+
+        userResponse = MsgBox("Recalculate rates with current weight and dimension data?", vbYesNo)
+
+        If userResponse = vbYes Then
+            Call DumpBillData
+
+            selectedProv = GetProvinceCode(UBillEntry.Field26.Value)
+            selectedCity = UBillEntry.Field25.Value
+
+            '--- Validate that the city exists in the rate table before
+            '--- launching ProcessData. Also confirm the province matches
+            '--- the original province selection for duplicate city names.
+            '--- If not found, stay in skid modify mode so the user can
+            '--- correct the address or continue as-is.
+            cityToCheck = Trim(UCase(selectedCity))
+            provToCheck = Trim(UCase(selectedProv))
+
+            cityFound = False
+            provinceMatchFound = False
+            prov1 = ""
+            prov2 = ""
+
+            If cityToCheck <> "" Then
+                With CodeData.Range("E2:E9999")
+                    Set foundCell = .Find(What:=cityToCheck, LookIn:=xlValues, LookAt:=xlWhole)
+
+                    If Not foundCell Is Nothing Then
+                        cityFound = True
+                        firstAddr = foundCell.Address
+
+                        Do
+                            If Trim(UCase(CodeData.Range("F" & foundCell.Row).Value)) = provToCheck Then
+                                provinceMatchFound = True
+                                Exit Do
+                            Else
+                                If prov1 = "" Then
+                                    prov1 = Trim(UCase(CodeData.Range("F" & foundCell.Row).Value))
+                                ElseIf prov2 = "" Then
+                                    If Trim(UCase(CodeData.Range("F" & foundCell.Row).Value)) <> prov1 Then
+                                        prov2 = Trim(UCase(CodeData.Range("F" & foundCell.Row).Value))
+                                    End If
+                                End If
+                            End If
+
+                            Set foundCell = .FindNext(foundCell)
+                            If foundCell Is Nothing Then Exit Do
+                        Loop While foundCell.Address <> firstAddr
+                    End If
+                End With
+            End If
+
+            If Not cityFound Then
+                MsgBox "The destination city " & cityToCheck & " was not found in the list of rates." & vbCrLf & vbCrLf & _
+                       "You can continue without getting new rates or use the Modify Address button to change to another address." & vbCrLf & vbCrLf & _
+                       "Any changes made to weights and volumes will be loaded into the bill.", _
+                       vbExclamation, "City Not Found"
+
+                '--- Stay in skid modify mode so the user can keep working.
+                '--- Changes made to CtrlPnl are still live and will be picked
+                '--- up when they press CONTINUE again or choose No to recalculate.
+                Exit Sub
+            End If
+
+            If Not provinceMatchFound Then
+                MsgBox "The destination city " & cityToCheck & " exists in the rater, but not for province " & provToCheck & "." & vbCrLf & vbCrLf & _
+                       "You can continue without getting new rates or use the Modify Address button to change to another address." & vbCrLf & vbCrLf & _
+                       "Any changes made to weights and volumes will be loaded into the bill.", _
+                       vbExclamation, "City/Province Not Found"
+
+                '--- Stay in skid modify mode so the user can keep working.
+                Exit Sub
+            End If
+
+            citySelect = True
+
+            '--- Stay stripped while URates is open.
+            Call ProcessData
+
+            citySelect = False
+            Me.Field57.Tag = ""
+
+            Exit Sub
+
+        Else
+            '--- No recalculate.
+            '--- If the bill was originally rated/locked, discard the temporary
+            '--- skid edits and restore the original bill unchanged.
+            '--- If the bill was originally not rated/locked, keep the skid edits,
+            '--- keep any manual rates as-is, and leave the bill unlocked.
+            If UCase(Trim(Me.Field57.Tag)) = "1" Or UCase(Trim(Me.Field57.Tag)) = "TRUE" Then
+                Me.Field57.Value = Me.Field57.Tag
+                Call LockRatingFields(True)
+                Call RepopulateBillFromAccess
+            Else
+                Me.Field57.Value = Me.Field57.Tag
+                Call LockRatingFields(False)
+                Call DumpBillData
+                Call RepopulateBillFromAccess
+            End If
+
+            Call RestoreDefaultView
+            Me.Field57.Tag = ""
+        End If
+
+    End If
+
+    Exit Sub
+
+ErrorHandler:
+    Call HandleError("UBillEntry.ContinueBtn_Click", Err.Number, Err.Description, "isMultiple=" & isMultiple)
+
+End Sub
+
+Private Sub Field9_KeyPress(ByVal KeyAscii As MSForms.ReturnInteger)
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Select Case KeyAscii
+        Case 48 To 57 ' Allow numbers (0-9)
+        Case Else
+            KeyAscii = 0 ' Block all other characters
+    End Select
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field9_KeyPress", Err.Number, Err.Description, "KeyAscii: " & KeyAscii)
+End Sub
+
+Private Sub Field9_Exit(ByVal Cancel As MSForms.ReturnBoolean)
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    If IsNumeric(Me.Field9.Value) And Me.Field9.Value <> "" Then
+        Me.Field9.Value = CLng(Me.Field9.Value) ' Force whole number
+    ElseIf Me.Field9.Value = "" Then
+        Me.Field9.Value = "0" ' Leave blank if empty
+    Else
+        MsgBox "Please enter a whole number.", vbExclamation
+        Cancel = True ' Prevent leaving the field until input is corrected
+    End If
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field9_Exit", Err.Number, Err.Description, "Field9 value: " & Me.Field9.Value)
+End Sub
+
+Private Sub Field10_KeyPress(ByVal KeyAscii As MSForms.ReturnInteger)
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Select Case KeyAscii
+        Case 48 To 57 ' Allow numbers (0-9)
+        Case Else
+            KeyAscii = 0 ' Block all other characters
+    End Select
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field10_KeyPress", Err.Number, Err.Description, "KeyAscii: " & KeyAscii)
+End Sub
+
+Private Sub Field10_Exit(ByVal Cancel As MSForms.ReturnBoolean)
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    If IsNumeric(Me.Field10.Value) And Me.Field10.Value <> "" Then
+        Me.Field10.Value = CLng(Me.Field10.Value) ' Force whole number
+    ElseIf Me.Field10.Value = "" Then
+        Me.Field10.Value = "0" ' Leave blank if empty
+    Else
+        MsgBox "Please enter a whole number.", vbExclamation
+        Cancel = True ' Prevent leaving the field until input is corrected
+    End If
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field10_Exit", Err.Number, Err.Description, "Field10 value: " & Me.Field10.Value)
+End Sub
+
+Private Sub Field11_KeyPress(ByVal KeyAscii As MSForms.ReturnInteger)
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Select Case KeyAscii
+        Case 48 To 57 ' Allow numbers (0-9)
+        Case 46 ' Allow decimal point
+            If InStr(Me.Field11.Value, ".") > 0 Then KeyAscii = 0 ' Block if decimal already exists
+        Case Else
+            KeyAscii = 0 ' Block all other characters
+    End Select
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field11_KeyPress", Err.Number, Err.Description, "KeyAscii: " & KeyAscii)
+End Sub
+
+Private Sub Field11_Exit(ByVal Cancel As MSForms.ReturnBoolean)
+    ' LAST MODIFIED April 18, 2026
+
+    On Error GoTo ErrorHandler
+
+    ' If the field is currently locked, do not validate or reformat it.
+    ' Rated bills keep this field protected unless Modify unlocks it.
+    If Me.Field11.Locked Then Exit Sub
+
+            If IsNumeric(Me.Field11.Value) And Me.Field11.Value <> "" Then
+                Me.Field11.Value = Format(CDbl(Me.Field11.Value), "0.0")   ' Force to 1 decimal point
+            ElseIf Me.Field11.Value = "" Then
+                Me.Field11.Value = "0.0"                                      ' Leave blank if empty
+            Else
+                MsgBox "Please enter a valid number with one decimal place.", vbExclamation
+                Cancel = True                                              ' Prevent leaving the field until input is corrected
+            End If
+
+    Exit Sub
+
+ErrorHandler:
+    Call HandleError("UBillEntry.Field11_Exit", Err.Number, Err.Description, _
+        "Field11 value " & Me.Field11.Value)
+End Sub
+
+Private Sub Field14_KeyPress(ByVal KeyAscii As MSForms.ReturnInteger)
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Select Case KeyAscii
+        Case 48 To 57 ' Allow numbers (0-9)
+        Case 46 ' Allow decimal point
+        Case 36 ' Allow dollar sign ($)
+        Case Else
+            KeyAscii = 0 ' Block all other characters
+    End Select
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field14_KeyPress", Err.Number, Err.Description, "KeyAscii: " & KeyAscii)
+End Sub
+
+Private Sub Field15_KeyPress(ByVal KeyAscii As MSForms.ReturnInteger)
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Select Case KeyAscii
+        Case 48 To 57 ' Allow numbers (0-9)
+        Case 46 ' Allow decimal point
+        Case 36 ' Allow dollar sign ($)
+        Case Else
+            KeyAscii = 0 ' Block all other characters
+    End Select
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field15_KeyPress", Err.Number, Err.Description, "KeyAscii: " & KeyAscii)
+End Sub
+
+Private Sub Field16_KeyPress(ByVal KeyAscii As MSForms.ReturnInteger)
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Select Case KeyAscii
+        Case 48 To 57 ' Allow numbers (0-9)
+        Case 46 ' Allow decimal point
+        Case 36 ' Allow dollar sign ($)
+        Case Else
+            KeyAscii = 0 ' Block all other characters
+    End Select
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field16_KeyPress", Err.Number, Err.Description, "KeyAscii: " & KeyAscii)
+End Sub
+
+Private Sub Field17_KeyPress(ByVal KeyAscii As MSForms.ReturnInteger)
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Select Case KeyAscii
+        Case 48 To 57 ' Allow numbers (0-9)
+        Case 46 ' Allow decimal point
+        Case 36 ' Allow dollar sign ($)
+        Case Else
+            KeyAscii = 0 ' Block all other characters
+    End Select
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field17_KeyPress", Err.Number, Err.Description, "KeyAscii: " & KeyAscii)
+End Sub
+
+Private Sub Field14_Exit(ByVal Cancel As MSForms.ReturnBoolean)
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Dim userInput As String
+    userInput = Trim(Me.Field14.Value) ' Ensure no extra spaces
+    
+    If IsNumeric(userInput) And userInput <> "" Then
+        ' Always format as currency
+        Me.Field14.Value = FormatCurrency(CDbl(userInput))
+    ElseIf userInput = "" Or userInput = "$" Or userInput = "." Then
+        Me.Field14.Value = "$0.00"
+    Else
+        MsgBox "Please enter a valid numeric value.", vbExclamation
+        Cancel = True ' Prevent leaving until corrected
+        Me.Field14.Value = "$0.00"
+        Exit Sub
+    End If
+    
+    ' Update Field17's sum after any change
+    Call UpdateTotalField17
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field14_Exit", Err.Number, Err.Description, "Field14 value: " & Me.Field14.Value)
+End Sub
+
+Private Sub Field15_Exit(ByVal Cancel As MSForms.ReturnBoolean)
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Dim userInput As String
+    userInput = Trim(Me.Field15.Value) ' Ensure no extra spaces
+    
+    If IsNumeric(userInput) And userInput <> "" Then
+        Me.Field15.Value = FormatCurrency(CDbl(userInput))
+    ElseIf userInput = "" Or userInput = "$" Or userInput = "." Then
+        Me.Field15.Value = "$0.00"
+    Else
+        MsgBox "Please enter a valid numeric value.", vbExclamation
+        Cancel = True
+        Me.Field15.Value = "$0.00"
+        Exit Sub
+    End If
+    
+    ' Update Field17's sum
+    Call UpdateTotalField17
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field15_Exit", Err.Number, Err.Description, "Field15 value: " & Me.Field15.Value)
+End Sub
+
+Private Sub Field16_Exit(ByVal Cancel As MSForms.ReturnBoolean)
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Dim userInput As String
+    userInput = Trim(Me.Field16.Value) ' Ensure no extra spaces
+    
+    If IsNumeric(userInput) And userInput <> "" Then
+        Me.Field16.Value = FormatCurrency(CDbl(userInput))
+    ElseIf userInput = "" Or userInput = "$" Or userInput = "." Then
+        Me.Field16.Value = "$0.00"
+    Else
+        MsgBox "Please enter a valid dollar amount value.", vbExclamation
+        Cancel = True
+        Me.Field16.Value = "$0.00"
+        Exit Sub
+    End If
+    
+    ' Update Field17's sum
+    Call UpdateTotalField17
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field16_Exit", Err.Number, Err.Description, "Field16 value: " & Me.Field16.Value)
+End Sub
+
+Private Sub UpdateTotalField17()
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Dim total As Double
+    
+    ' Remove formatting properly before summing
+    total = CDbl(Replace(Replace(Me.Field14.Value, "$", ""), ",", "")) + _
+            CDbl(Replace(Replace(Me.Field15.Value, "$", ""), ",", "")) + _
+            CDbl(Replace(Replace(Me.Field16.Value, "$", ""), ",", ""))
+    
+    ' Format the final total as currency
+    Me.Field17.Value = FormatCurrency(total)
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.UpdateTotalField17", Err.Number, Err.Description, "Calculating total")
+End Sub
+
+Private Sub Field17_Exit(ByVal Cancel As MSForms.ReturnBoolean)
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Dim userInput As String
+    userInput = Trim(Me.Field17.Value) ' Ensure no extra spaces
+    
+    If IsNumeric(userInput) And userInput <> "" Then
+        ' Always format as currency, even if the user enters a whole number
+        Me.Field17.Value = FormatCurrency(CDbl(userInput))
+    ElseIf userInput = "" Or userInput = "$" Or userInput = "." Then
+        Me.Field17.Value = "$0.00" ' Leave $0.00 if the field is empty
+    Else
+        ' Handle invalid input
+        MsgBox "Please enter a valid numeric value.", vbExclamation
+        Cancel = True ' Prevent leaving the field until input is corrected
+        Me.Field17.Value = "$0.00"
+        Exit Sub
+    End If
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field17_Exit", Err.Number, Err.Description, "Field17 value: " & Me.Field17.Value)
+End Sub
+
+Private Sub Field4_Change()
+'***LAST MODIFIED: October 20, 2025***
+    On Error GoTo ErrorHandler
+    
+    Dim cursorPos As Integer
+    Dim textLength As Integer
+    
+    ' Save cursor position
+    cursorPos = Me.Field4.SelStart
+    textLength = Len(Me.Field4.text)
+    
+    ' Convert to uppercase
+    Me.Field4.Value = UCase(Me.Field4.Value)
+    
+    ' Maintain cursor position if editing in the middle
+    If cursorPos > 0 And cursorPos < textLength Then
+        Me.Field4.SelStart = cursorPos
+        Me.Field4.SelLength = 0
+    End If
+    
+    Exit Sub
+    
+ErrorHandler:
+    Call HandleError("UBillEntry.Field4_Change", Err.Number, Err.Description, "Field4 value: " & Me.Field4.Value)
+End Sub
+
+Private Sub Field5_Change()
+'***LAST MODIFIED: October 20, 2025***
+    On Error GoTo ErrorHandler
+    
+    Dim cursorPos As Integer
+    Dim textLength As Integer
+    
+    ' Save cursor position
+    cursorPos = Me.Field5.SelStart
+    textLength = Len(Me.Field5.text)
+    
+    ' Convert to uppercase
+    Me.Field5.Value = UCase(Me.Field5.Value)
+    
+    ' Maintain cursor position if editing in the middle
+    If cursorPos > 0 And cursorPos < textLength Then
+        Me.Field5.SelStart = cursorPos
+        Me.Field5.SelLength = 0
+    End If
+    
+    Exit Sub
+    
+ErrorHandler:
+    Call HandleError("UBillEntry.Field5_Change", Err.Number, Err.Description, "Field5 value: " & Me.Field5.Value)
+End Sub
+
+Private Sub Field6_Change()
+'***LAST MODIFIED: October 20, 2025***
+    On Error GoTo ErrorHandler
+    
+    Dim cursorPos As Integer
+    Dim textLength As Integer
+    
+    ' Save cursor position
+    cursorPos = Me.Field6.SelStart
+    textLength = Len(Me.Field6.text)
+    
+    ' Convert to uppercase
+    Me.Field6.Value = UCase(Me.Field6.Value)
+    
+    ' Maintain cursor position if editing in the middle
+    If cursorPos > 0 And cursorPos < textLength Then
+        Me.Field6.SelStart = cursorPos
+        Me.Field6.SelLength = 0
+    End If
+    
+    Exit Sub
+    
+ErrorHandler:
+    Call HandleError("UBillEntry.Field6_Change", Err.Number, Err.Description, "Field6 value: " & Me.Field6.Value)
+End Sub
+
+Private Sub Field7_Change()
+'***LAST MODIFIED: October 20, 2025***
+    On Error GoTo ErrorHandler
+    
+    Dim cursorPos As Integer
+    Dim textLength As Integer
+    
+    ' Save cursor position
+    cursorPos = Me.Field7.SelStart
+    textLength = Len(Me.Field7.text)
+    
+    ' Convert to uppercase
+    Me.Field7.Value = UCase(Me.Field7.Value)
+    
+    ' Maintain cursor position if editing in the middle
+    If cursorPos > 0 And cursorPos < textLength Then
+        Me.Field7.SelStart = cursorPos
+        Me.Field7.SelLength = 0
+    End If
+    
+    Exit Sub
+    
+ErrorHandler:
+    Call HandleError("UBillEntry.Field7_Change", Err.Number, Err.Description, "Field7 value: " & Me.Field7.Value)
+End Sub
+
+Private Sub Field8_Change()
+'***LAST MODIFIED: October 20, 2025***
+    On Error GoTo ErrorHandler
+    
+    Dim cursorPos As Integer
+    Dim textLength As Integer
+    
+    ' Save cursor position
+    cursorPos = Me.Field8.SelStart
+    textLength = Len(Me.Field8.text)
+    
+    ' Convert to uppercase
+    Me.Field8.Value = UCase(Me.Field8.Value)
+    
+    ' Maintain cursor position if editing in the middle
+    If cursorPos > 0 And cursorPos < textLength Then
+        Me.Field8.SelStart = cursorPos
+        Me.Field8.SelLength = 0
+    End If
+    
+    Exit Sub
+    
+ErrorHandler:
+    Call HandleError("UBillEntry.Field8_Change", Err.Number, Err.Description, "Field8 value: " & Me.Field8.Value)
+End Sub
+
+Private Sub Field31_Change()
+'***LAST MODIFIED: October 20, 2025***
+    On Error GoTo ErrorHandler
+    
+    Dim cursorPos As Integer
+    Dim textLength As Integer
+    
+    ' Save cursor position
+    cursorPos = Me.Field31.SelStart
+    textLength = Len(Me.Field31.text)
+    
+    ' Convert to uppercase
+    Me.Field31.Value = UCase(Me.Field31.Value)
+    
+    ' Maintain cursor position if editing in the middle
+    If cursorPos > 0 And cursorPos < textLength Then
+        Me.Field31.SelStart = cursorPos
+        Me.Field31.SelLength = 0
+    End If
+    
+    Exit Sub
+    
+ErrorHandler:
+    Call HandleError("UBillEntry.Field31_Change", Err.Number, Err.Description, "Field31 value: " & Me.Field31.Value)
+End Sub
+
+Private Sub Field32_Change()
+'***LAST MODIFIED: October 20, 2025***
+    On Error GoTo ErrorHandler
+    
+    Dim cursorPos As Integer
+    Dim textLength As Integer
+    
+    ' Save cursor position
+    cursorPos = Me.Field32.SelStart
+    textLength = Len(Me.Field32.text)
+    
+    ' Convert to uppercase
+    Me.Field32.Value = UCase(Me.Field32.Value)
+    
+    ' Maintain cursor position if editing in the middle
+    If cursorPos > 0 And cursorPos < textLength Then
+        Me.Field32.SelStart = cursorPos
+        Me.Field32.SelLength = 0
+    End If
+    
+    Exit Sub
+    
+ErrorHandler:
+    Call HandleError("UBillEntry.Field32_Change", Err.Number, Err.Description, "Field32 value: " & Me.Field32.Value)
+End Sub
+
+Private Sub Field33_KeyPress(ByVal KeyAscii As MSForms.ReturnInteger)
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Select Case KeyAscii
+        Case 48 To 57 ' Allow numbers (0-9)
+        Case Else
+            KeyAscii = 0 ' Block all other characters
+    End Select
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field33_KeyPress", Err.Number, Err.Description, "KeyAscii: " & KeyAscii)
+End Sub
+
+Private Sub Field35_KeyPress(ByVal KeyAscii As MSForms.ReturnInteger)
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Select Case KeyAscii
+        Case 48 To 57 ' Allow numbers (0-9)
+        Case Else
+            KeyAscii = 0 ' Block all other characters
+    End Select
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field35_KeyPress", Err.Number, Err.Description, "KeyAscii: " & KeyAscii)
+End Sub
+
+Private Sub Field37_KeyPress(ByVal KeyAscii As MSForms.ReturnInteger)
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Select Case KeyAscii
+        Case 48 To 57 ' Allow numbers (0-9)
+        Case Else
+            KeyAscii = 0 ' Block all other characters
+    End Select
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field37_KeyPress", Err.Number, Err.Description, "KeyAscii: " & KeyAscii)
+End Sub
+
+Private Sub Field39_KeyPress(ByVal KeyAscii As MSForms.ReturnInteger)
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Select Case KeyAscii
+        Case 48 To 57 ' Allow numbers (0-9)
+        Case Else
+            KeyAscii = 0 ' Block all other characters
+    End Select
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field39_KeyPress", Err.Number, Err.Description, "KeyAscii: " & KeyAscii)
+End Sub
+
+Private Sub Field41_KeyPress(ByVal KeyAscii As MSForms.ReturnInteger)
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Select Case KeyAscii
+        Case 48 To 57 ' Allow numbers (0-9)
+        Case Else
+            KeyAscii = 0 ' Block all other characters
+    End Select
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field41_KeyPress", Err.Number, Err.Description, "KeyAscii: " & KeyAscii)
+End Sub
+
+Private Sub Field43_KeyPress(ByVal KeyAscii As MSForms.ReturnInteger)
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Select Case KeyAscii
+        Case 48 To 57 ' Allow numbers (0-9)
+        Case Else
+            KeyAscii = 0 ' Block all other characters
+    End Select
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field43_KeyPress", Err.Number, Err.Description, "KeyAscii: " & KeyAscii)
+End Sub
+
+Private Sub Field45_KeyPress(ByVal KeyAscii As MSForms.ReturnInteger)
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Select Case KeyAscii
+        Case 48 To 57 ' Allow numbers (0-9)
+        Case Else
+            KeyAscii = 0 ' Block all other characters
+    End Select
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field45_KeyPress", Err.Number, Err.Description, "KeyAscii: " & KeyAscii)
+End Sub
+
+Private Sub Field47_KeyPress(ByVal KeyAscii As MSForms.ReturnInteger)
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Select Case KeyAscii
+        Case 48 To 57 ' Allow numbers (0-9)
+        Case Else
+            KeyAscii = 0 ' Block all other characters
+    End Select
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field47_KeyPress", Err.Number, Err.Description, "KeyAscii: " & KeyAscii)
+End Sub
+
+Private Sub Field12_Change()
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Dim cursorPos As Integer
+    Dim textLength As Integer
+    
+    cursorPos = Me.Field12.SelStart
+    textLength = Len(Me.Field12.text)
+    
+    Me.Field12.Value = UCase(Me.Field12.Value)
+    
+    ' Maintain cursor position if editing in the middle
+    If cursorPos > 0 And cursorPos < textLength Then
+        Me.Field12.SelStart = cursorPos
+        Me.Field12.SelLength = 0
+    End If
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field12_Change", Err.Number, Err.Description, "Field12 change event")
+End Sub
+
+Private Sub Field13_Change()
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Dim cursorPos As Integer
+    Dim textLength As Integer
+    
+    cursorPos = Me.Field13.SelStart
+    textLength = Len(Me.Field13.text)
+    
+    Me.Field13.Value = UCase(Me.Field13.Value)
+    
+    ' Maintain cursor position if editing in the middle
+    If cursorPos > 0 And cursorPos < textLength Then
+        Me.Field13.SelStart = cursorPos
+        Me.Field13.SelLength = 0
+    End If
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field13_Change", Err.Number, Err.Description, "Field13 change event")
+End Sub
+
+Private Sub Field18_Change()
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Dim cursorPos As Integer
+    Dim textLength As Integer
+    
+    cursorPos = Me.Field18.SelStart
+    textLength = Len(Me.Field18.text)
+    
+    Me.Field18.Value = UCase(Me.Field18.Value)
+    
+    ' Maintain cursor position if editing in the middle
+    If cursorPos > 0 And cursorPos < textLength Then
+        Me.Field18.SelStart = cursorPos
+        Me.Field18.SelLength = 0
+    End If
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field18_Change", Err.Number, Err.Description, "Field18 change event")
+End Sub
+
+Private Sub Field21_Change()
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Dim cursorPos As Integer
+    Dim textLength As Integer
+    
+    cursorPos = Me.Field21.SelStart
+    textLength = Len(Me.Field21.text)
+    
+    Me.Field21.Value = UCase(Me.Field21.Value)
+    
+    ' Maintain cursor position if editing in the middle
+    If cursorPos > 0 And cursorPos < textLength Then
+        Me.Field21.SelStart = cursorPos
+        Me.Field21.SelLength = 0
+    End If
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field21_Change", Err.Number, Err.Description, "Field21 change event")
+End Sub
+
+Private Sub Field22_Change()
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Dim cursorPos As Integer
+    Dim textLength As Integer
+    
+    cursorPos = Me.Field22.SelStart
+    textLength = Len(Me.Field22.text)
+    
+    Me.Field22.Value = UCase(Me.Field22.Value)
+    
+    ' Maintain cursor position if editing in the middle
+    If cursorPos > 0 And cursorPos < textLength Then
+        Me.Field22.SelStart = cursorPos
+        Me.Field22.SelLength = 0
+    End If
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field22_Change", Err.Number, Err.Description, "Field22 change event")
+End Sub
+
+Private Sub Field23_Change()
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Dim cursorPos As Integer
+    Dim textLength As Integer
+    
+    cursorPos = Me.Field23.SelStart
+    textLength = Len(Me.Field23.text)
+    
+    Me.Field23.Value = UCase(Me.Field23.Value)
+    
+    ' Maintain cursor position if editing in the middle
+    If cursorPos > 0 And cursorPos < textLength Then
+        Me.Field23.SelStart = cursorPos
+        Me.Field23.SelLength = 0
+    End If
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field23_Change", Err.Number, Err.Description, "Field23 change event")
+End Sub
+
+Private Sub Field24_Change()
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Dim cursorPos As Integer
+    Dim textLength As Integer
+    
+    cursorPos = Me.Field24.SelStart
+    textLength = Len(Me.Field24.text)
+    
+    Me.Field24.Value = UCase(Me.Field24.Value)
+    
+    ' Maintain cursor position if editing in the middle
+    If cursorPos > 0 And cursorPos < textLength Then
+        Me.Field24.SelStart = cursorPos
+        Me.Field24.SelLength = 0
+    End If
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field24_Change", Err.Number, Err.Description, "Field24 change event")
+End Sub
+
+Private Sub Field25_Change()
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Dim cursorPos As Integer
+    Dim textLength As Integer
+    
+    cursorPos = Me.Field25.SelStart
+    textLength = Len(Me.Field25.text)
+    
+    Me.Field25.Value = UCase(Me.Field25.Value)
+    
+    ' Maintain cursor position if editing in the middle
+    If cursorPos > 0 And cursorPos < textLength Then
+        Me.Field25.SelStart = cursorPos
+        Me.Field25.SelLength = 0
+    End If
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field25_Change", Err.Number, Err.Description, "Field25 change event")
+End Sub
+
+Private Sub Field27_Change()
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Dim cursorPos As Integer
+    Dim textLength As Integer
+    
+    cursorPos = Me.Field27.SelStart
+    textLength = Len(Me.Field27.text)
+    
+    Me.Field27.Value = UCase(Me.Field27.Value)
+    
+    ' Maintain cursor position if editing in the middle
+    If cursorPos > 0 And cursorPos < textLength Then
+        Me.Field27.SelStart = cursorPos
+        Me.Field27.SelLength = 0
+    End If
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field27_Change", Err.Number, Err.Description, "Field27 change event")
+End Sub
+
+Private Sub Field28_Change()
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Dim cursorPos As Integer
+    Dim textLength As Integer
+    
+    cursorPos = Me.Field28.SelStart
+    textLength = Len(Me.Field28.text)
+    
+    Me.Field28.Value = UCase(Me.Field28.Value)
+    
+    ' Maintain cursor position if editing in the middle
+    If cursorPos > 0 And cursorPos < textLength Then
+        Me.Field28.SelStart = cursorPos
+        Me.Field28.SelLength = 0
+    End If
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field28_Change", Err.Number, Err.Description, "Field28 change event")
+End Sub
+
+Private Sub Field29_Change()
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Dim cursorPos As Integer
+    Dim textLength As Integer
+    
+    cursorPos = Me.Field29.SelStart
+    textLength = Len(Me.Field29.text)
+    
+    Me.Field29.Value = UCase(Me.Field29.Value)
+    
+    ' Maintain cursor position if editing in the middle
+    If cursorPos > 0 And cursorPos < textLength Then
+        Me.Field29.SelStart = cursorPos
+        Me.Field29.SelLength = 0
+    End If
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field29_Change", Err.Number, Err.Description, "Field29 change event")
+End Sub
+
+Private Sub Field34_Change()
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Dim cursorPos As Integer
+    Dim textLength As Integer
+    
+    cursorPos = Me.Field34.SelStart
+    textLength = Len(Me.Field34.text)
+    
+    Me.Field34.Value = UCase(Me.Field34.Value)
+    
+    Billing.AutoComplete Me.Field34
+    Billing.UpdateButtonStates Me.Field34, Me.btnSave34, Me.btnDelete34
+    
+    ' Maintain cursor position if editing in the middle
+    If cursorPos > 0 And cursorPos < textLength Then
+        Me.Field34.SelStart = cursorPos
+        Me.Field34.SelLength = 0
+    End If
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field34_Change", Err.Number, Err.Description, "Field34 change event")
+End Sub
+
+Private Sub Field36_Change()
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Dim cursorPos As Integer
+    Dim textLength As Integer
+    
+    cursorPos = Me.Field36.SelStart
+    textLength = Len(Me.Field36.text)
+    
+    Me.Field36.Value = UCase(Me.Field36.Value)
+    
+    Billing.AutoComplete Me.Field36
+    Billing.UpdateButtonStates Me.Field36, Me.btnSave36, Me.btnDelete36
+    
+    If cursorPos > 0 And cursorPos < textLength Then
+        Me.Field36.SelStart = cursorPos
+        Me.Field36.SelLength = 0
+    End If
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field36_Change", Err.Number, Err.Description, "Field36 change event")
+End Sub
+
+Private Sub Field38_Change()
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Dim cursorPos As Integer
+    Dim textLength As Integer
+    
+    cursorPos = Me.Field38.SelStart
+    textLength = Len(Me.Field38.text)
+    
+    Me.Field38.Value = UCase(Me.Field38.Value)
+    
+    Billing.AutoComplete Me.Field38
+    Billing.UpdateButtonStates Me.Field38, Me.btnSave38, Me.btnDelete38
+    
+    If cursorPos > 0 And cursorPos < textLength Then
+        Me.Field38.SelStart = cursorPos
+        Me.Field38.SelLength = 0
+    End If
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field38_Change", Err.Number, Err.Description, "Field38 change event")
+End Sub
+
+Private Sub Field40_Change()
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Dim cursorPos As Integer
+    Dim textLength As Integer
+    
+    cursorPos = Me.Field40.SelStart
+    textLength = Len(Me.Field40.text)
+    
+    Me.Field40.Value = UCase(Me.Field40.Value)
+    
+    Billing.AutoComplete Me.Field40
+    Billing.UpdateButtonStates Me.Field40, Me.btnSave40, Me.btnDelete40
+    
+    If cursorPos > 0 And cursorPos < textLength Then
+        Me.Field40.SelStart = cursorPos
+        Me.Field40.SelLength = 0
+    End If
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field40_Change", Err.Number, Err.Description, "Field40 change event")
+End Sub
+
+Private Sub Field42_Change()
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Dim cursorPos As Integer
+    Dim textLength As Integer
+    
+    cursorPos = Me.Field42.SelStart
+    textLength = Len(Me.Field42.text)
+    
+    Me.Field42.Value = UCase(Me.Field42.Value)
+    
+    Billing.AutoComplete Me.Field42
+    Billing.UpdateButtonStates Me.Field42, Me.btnSave42, Me.btnDelete42
+    
+    If cursorPos > 0 And cursorPos < textLength Then
+        Me.Field42.SelStart = cursorPos
+        Me.Field42.SelLength = 0
+    End If
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field42_Change", Err.Number, Err.Description, "Field42 change event")
+End Sub
+
+Private Sub Field44_Change()
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Dim cursorPos As Integer
+    Dim textLength As Integer
+    
+    cursorPos = Me.Field44.SelStart
+    textLength = Len(Me.Field44.text)
+    
+    Me.Field44.Value = UCase(Me.Field44.Value)
+    
+    Billing.AutoComplete Me.Field44
+    Billing.UpdateButtonStates Me.Field44, Me.btnSave44, Me.btnDelete44
+    
+    If cursorPos > 0 And cursorPos < textLength Then
+        Me.Field44.SelStart = cursorPos
+        Me.Field44.SelLength = 0
+    End If
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field44_Change", Err.Number, Err.Description, "Field44 change event")
+End Sub
+
+Private Sub Field46_Change()
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Dim cursorPos As Integer
+    Dim textLength As Integer
+    
+    cursorPos = Me.Field46.SelStart
+    textLength = Len(Me.Field46.text)
+    
+    Me.Field46.Value = UCase(Me.Field46.Value)
+    
+    Billing.AutoComplete Me.Field46
+    Billing.UpdateButtonStates Me.Field46, Me.btnSave46, Me.btnDelete46
+    
+    If cursorPos > 0 And cursorPos < textLength Then
+        Me.Field46.SelStart = cursorPos
+        Me.Field46.SelLength = 0
+    End If
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field46_Change", Err.Number, Err.Description, "Field46 change event")
+End Sub
+
+Private Sub Field48_Change()
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Dim cursorPos As Integer
+    Dim textLength As Integer
+    
+    cursorPos = Me.Field48.SelStart
+    textLength = Len(Me.Field48.text)
+    
+    Me.Field48.Value = UCase(Me.Field48.Value)
+    
+    Billing.AutoComplete Me.Field48
+    Billing.UpdateButtonStates Me.Field48, Me.btnSave48, Me.btnDelete48
+    
+    If cursorPos > 0 And cursorPos < textLength Then
+        Me.Field48.SelStart = cursorPos
+        Me.Field48.SelLength = 0
+    End If
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field48_Change", Err.Number, Err.Description, "Field48 change event")
+End Sub
+
+Private Sub Field34_KeyDown(ByVal KeyCode As MSForms.ReturnInteger, ByVal Shift As Integer)
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    If KeyCode = 8 Or KeyCode = 32 Then IgnoreChange = True
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field34_KeyDown", Err.Number, Err.Description, "KeyCode: " & KeyCode)
+End Sub
+
+Private Sub Field34_KeyUp(ByVal KeyCode As MSForms.ReturnInteger, ByVal Shift As Integer)
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    IgnoreChange = False ' Reset after key press is released
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field34_KeyUp", Err.Number, Err.Description, "KeyCode: " & KeyCode)
+End Sub
+
+Private Sub Field36_KeyDown(ByVal KeyCode As MSForms.ReturnInteger, ByVal Shift As Integer)
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    If KeyCode = 8 Or KeyCode = 32 Then IgnoreChange = True
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field36_KeyDown", Err.Number, Err.Description, "KeyCode: " & KeyCode)
+End Sub
+
+Private Sub Field36_KeyUp(ByVal KeyCode As MSForms.ReturnInteger, ByVal Shift As Integer)
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    IgnoreChange = False
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field36_KeyUp", Err.Number, Err.Description, "KeyCode: " & KeyCode)
+End Sub
+
+Private Sub Field38_KeyDown(ByVal KeyCode As MSForms.ReturnInteger, ByVal Shift As Integer)
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    If KeyCode = 8 Or KeyCode = 32 Then IgnoreChange = True
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field38_KeyDown", Err.Number, Err.Description, "KeyCode: " & KeyCode)
+End Sub
+
+Private Sub Field38_KeyUp(ByVal KeyCode As MSForms.ReturnInteger, ByVal Shift As Integer)
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    IgnoreChange = False
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field38_KeyUp", Err.Number, Err.Description, "KeyCode: " & KeyCode)
+End Sub
+
+Private Sub Field40_KeyDown(ByVal KeyCode As MSForms.ReturnInteger, ByVal Shift As Integer)
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    If KeyCode = 8 Or KeyCode = 32 Then IgnoreChange = True
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field40_KeyDown", Err.Number, Err.Description, "KeyCode: " & KeyCode)
+End Sub
+
+Private Sub Field40_KeyUp(ByVal KeyCode As MSForms.ReturnInteger, ByVal Shift As Integer)
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    IgnoreChange = False
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field40_KeyUp", Err.Number, Err.Description, "KeyCode: " & KeyCode)
+End Sub
+
+Private Sub Field42_KeyDown(ByVal KeyCode As MSForms.ReturnInteger, ByVal Shift As Integer)
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    If KeyCode = 8 Or KeyCode = 32 Then IgnoreChange = True
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field42_KeyDown", Err.Number, Err.Description, "KeyCode: " & KeyCode)
+End Sub
+
+Private Sub Field42_KeyUp(ByVal KeyCode As MSForms.ReturnInteger, ByVal Shift As Integer)
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    IgnoreChange = False
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field42_KeyUp", Err.Number, Err.Description, "KeyCode: " & KeyCode)
+End Sub
+
+Private Sub Field44_KeyDown(ByVal KeyCode As MSForms.ReturnInteger, ByVal Shift As Integer)
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    If KeyCode = 8 Or KeyCode = 32 Then IgnoreChange = True
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field44_KeyDown", Err.Number, Err.Description, "KeyCode: " & KeyCode)
+End Sub
+
+Private Sub Field44_KeyUp(ByVal KeyCode As MSForms.ReturnInteger, ByVal Shift As Integer)
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    IgnoreChange = False
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field44_KeyUp", Err.Number, Err.Description, "KeyCode: " & KeyCode)
+End Sub
+
+Private Sub Field46_KeyDown(ByVal KeyCode As MSForms.ReturnInteger, ByVal Shift As Integer)
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    If KeyCode = 8 Or KeyCode = 32 Then IgnoreChange = True
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field46_KeyDown", Err.Number, Err.Description, "KeyCode: " & KeyCode)
+End Sub
+
+Private Sub Field46_KeyUp(ByVal KeyCode As MSForms.ReturnInteger, ByVal Shift As Integer)
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    IgnoreChange = False
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field46_KeyUp", Err.Number, Err.Description, "KeyCode: " & KeyCode)
+End Sub
+
+Private Sub Field48_KeyDown(ByVal KeyCode As MSForms.ReturnInteger, ByVal Shift As Integer)
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    If KeyCode = 8 Or KeyCode = 32 Then IgnoreChange = True
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field48_KeyDown", Err.Number, Err.Description, "KeyCode: " & KeyCode)
+End Sub
+
+Private Sub Field48_KeyUp(ByVal KeyCode As MSForms.ReturnInteger, ByVal Shift As Integer)
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    IgnoreChange = False
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field48_KeyUp", Err.Number, Err.Description, "KeyCode: " & KeyCode)
+End Sub
+
+Sub ExportAndCopyPDF()
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Dim wsBill As Worksheet
+    Dim localPath As String, destFolder As String, networkFilePath As String
+    Dim fso As Object
+    
+    Set wsBill = PrintableBill
+    
+    ' Export locally first.
+    localPath = "C:\Temp\PrintableBill_" & Format(Now, "yyyymmdd_hhmmss") & ".pdf"
+    
+    ' Make sure local folder exists
+    If Dir("C:\Temp\", vbDirectory) = "" Then
+        MkDir "C:\Temp\"
+    End If
+    
+    On Error Resume Next
+    wsBill.ExportAsFixedFormat Type:=xlTypePDF, fileName:=localPath, _
+        Quality:=xlQualityStandard, IncludeDocProperties:=True, IgnorePrintAreas:=False, OpenAfterPublish:=False
+    
+    If Err.Number <> 0 Then
+        MsgBox "Error exporting to PDF: " & Err.Description
+        Exit Sub
+    End If
+    
+    On Error GoTo 0
+    
+    ' Define the destination network folder.
+    destFolder = "\\Enterprise Connect\CSC\Business Operations\"
+    
+    ' Check if the folder exists.
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    
+    If Not fso.FolderExists(destFolder) Then
+        MsgBox "Destination folder not found:" & vbCrLf & destFolder
+        Exit Sub
+    End If
+    
+    ' Build the full network file path.
+    networkFilePath = destFolder & "PrintableBill_" & Format(Now, "yyyymmdd_hhmmss") & ".pdf"
+    
+    ' Attempt to copy the file using FSO.
+    On Error Resume Next
+    fso.CopyFile localPath, networkFilePath, True
+    
+    If Err.Number <> 0 Then
+        MsgBox "Error copying file to network path: " & Err.Description
+        ' As a fallback, try using a Shell command.
+        Dim command As String
+        command = "cmd /c copy /Y """ & localPath & """ """ & destFolder & """"
+        Shell command, vbHide
+    End If
+    
+    On Error GoTo 0
+    
+    ' Optionally, delete the local copy.
+    Kill localPath
+    
+    MsgBox "PDF successfully exported and copied to:" & vbCrLf & networkFilePath
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.ExportAndCopyPDF", Err.Number, Err.Description, "Exporting PDF to: " & networkFilePath)
+End Sub
+
+Private Sub PrintBill_Click()
+    '***LAST MODIFIED APRIL 21, 2026***
+    On Error GoTo ErrorHandler
+    
+    ' Disable screen updating to reduce flicker
+    Application.ScreenUpdating = False
+    Application.EnableEvents = False
+
+    ' Buildrefresh the printable sheet using new Printing module
+    If Not EnsureSONumber() Then
+        Application.ScreenUpdating = True
+        Application.EnableEvents = True
+        Exit Sub
+    End If
+    Call Printing.GeneratePrintableBill(Me)
+    
+    ' Confirm with user
+    Dim userResponse As VbMsgBoxResult
+    userResponse = MsgBox("Do you want to proceed?", vbYesNo + vbQuestion, "Confirmation")
+    
+    If userResponse = vbNo Then
+        Application.ScreenUpdating = True
+        Application.EnableEvents = True
+        Exit Sub
+    End If
+    
+    ' DYNAMIC PRINTER SETTINGS
+    Dim printerBaseName As String
+    Dim printerPort As String
+    
+    ' Get printer settings from CodeData sheet (B1 = printer name, C1 = port)
+    printerBaseName = Trim(CStr(CodeData.Range("B1").Value))
+    printerPort = Trim(CStr(CodeData.Range("C1").Value))
+    
+    Dim wsToPrint As Worksheet
+    Set wsToPrint = PrintableBill
+    
+    ' Temporarily make the sheet visible
+    wsToPrint.Visible = xlSheetVisible
+    
+    ' Attempt to print using configured printer with fallback
+    Dim printSuccess As Boolean
+    printSuccess = PrintWithFallback(wsToPrint, printerBaseName, printerPort, "BILL")
+    
+    ' Re-hide the sheet
+    wsToPrint.Visible = xlSheetVeryHidden
+    
+    ' Re-enable screen updating
+    Application.ScreenUpdating = True
+    Application.EnableEvents = True
+    
+    If Not printSuccess Then
+        ' User cancelled from printer selection form
+        Exit Sub
+    End If
+    
+    ' HIDE DOTTED PAGE BREAK LINES ON DASHBOARD
+    Call HideWorksheetPageBreaks(CtrlPnl)
+    
+    Exit Sub
+    
+ErrorHandler:
+    ' Ensure application settings are restored even on error
+    If Not wsToPrint Is Nothing Then
+        wsToPrint.Visible = xlSheetVeryHidden
+    End If
+    Application.ScreenUpdating = True
+    Application.EnableEvents = True
+    
+    Call HandleError("UBillEntry.PrintBill_Click", Err.Number, Err.Description, "Printing bill")
+End Sub
+
+    Private Function EnsureSONumber() As Boolean
+        ' LAST MODIFIED APRIL 21, 2026
+        ' Returns TRUE if it is safe to proceed with preview or print.
+        ' Returns FALSE if SO was blank - inserts NA, saves, and halts
+        ' so the user can review/change the SO before trying again.
+        On Error GoTo ErrorHandler
+
+        If Len(Trim(Me.Field2.Value)) = 0 Then
+            MsgBox "No Sales Order number has been entered." & vbCrLf & vbCrLf & _
+                   """N/A"" has been inserted as the Sales Order number and the bill " & _
+                   "has been saved. You may preview or print again once you are " & _
+                   "satisfied with the Sales Order number.", _
+                   vbExclamation, "Missing Sales Order Number"
+            Me.Field2.Value = "N/A"
+            Call DumpBillData
+            EnsureSONumber = False
+            Exit Function
+        End If
+
+        EnsureSONumber = True
+        Exit Function
+
+ErrorHandler:
+        Call HandleError("UBillEntry.EnsureSONumber", Err.Number, Err.Description, _
+            "Field2 value: " & Me.Field2.Value)
+        EnsureSONumber = False
+    End Function
+
+Private Sub Field19_Change()
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Static suppressEvent As Boolean
+    If suppressEvent Then Exit Sub
+    
+    suppressEvent = True ' Prevent double triggering
+    suppressEvent = False ' Reset flag after execution
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field19_Change", Err.Number, Err.Description, "Field19 change event")
+End Sub
+
+Private Sub Field20_Change()
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Static suppressEvent As Boolean
+    If suppressEvent Then Exit Sub
+    
+    suppressEvent = True ' Prevent double triggering
+    suppressEvent = False ' Reset flag after execution
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.Field20_Change", Err.Number, Err.Description, "Field20 change event")
+End Sub
+
+Private Sub Field53_Change()
+'***LAST MODIFIED: October 20, 2025***
+    On Error GoTo ErrorHandler
+    
+    Dim cursorPos As Integer
+    Dim textLength As Integer
+    
+    ' Save cursor position
+    cursorPos = Me.Field53.SelStart
+    textLength = Len(Me.Field53.text)
+    
+    ' Convert to uppercase
+    Me.Field53.Value = UCase(Me.Field53.Value)
+    
+    ' Maintain cursor position if editing in the middle
+    If cursorPos > 0 And cursorPos < textLength Then
+        Me.Field53.SelStart = cursorPos
+        Me.Field53.SelLength = 0
+    End If
+    
+    Exit Sub
+    
+ErrorHandler:
+    Call HandleError("UBillEntry.Field53_Change", Err.Number, Err.Description, "Field53 value: " & Me.Field53.Value)
+End Sub
+
+Private Sub Field26_KeyPress(ByVal KeyAscii As MSForms.ReturnInteger)
+    '***LAST MODIFIED SEPTEMBER 21 2025***
+    
+    ' Allow navigation keys (Tab, Enter) but block all editing keys
+    Select Case KeyAscii
+        Case 9   ' Tab
+            ' Allow Tab
+        Case 13  ' Enter
+            ' Allow Enter
+        Case Else
+            ' Block everything else
+            KeyAscii = 0
+    End Select
+End Sub
+
+Private Sub Field26_KeyDown(ByVal KeyCode As MSForms.ReturnInteger, ByVal Shift As Integer)
+    '***LAST MODIFIED SEPTEMBER 21 2025***
+    
+    ' Block editing keys but allow navigation
+    Select Case KeyCode
+        Case 37, 38, 39, 40  ' Arrow keys
+            ' Allow arrow keys
+        Case 36, 35          ' Home, End
+            ' Allow Home/End
+        Case 33, 34          ' Page Up, Page Down
+            ' Allow Page Up/Down
+        Case Else
+            ' Block everything else (Delete, Backspace, etc.)
+            KeyCode = 0
+    End Select
+End Sub
+
+' Save Button Click Events
+Private Sub btnSave34_Click()
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Billing.SaveProduct Field34, btnSave34, btnDelete34
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.btnSave34_Click", Err.Number, Err.Description, "Saving product 34")
+End Sub
+
+Private Sub btnSave36_Click()
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Billing.SaveProduct Field36, btnSave36, btnDelete36
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.btnSave36_Click", Err.Number, Err.Description, "Saving product 36")
+End Sub
+
+Private Sub btnSave38_Click()
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Billing.SaveProduct Field38, btnSave38, btnDelete38
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.btnSave38_Click", Err.Number, Err.Description, "Saving product 38")
+End Sub
+
+Private Sub btnSave40_Click()
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Billing.SaveProduct Field40, btnSave40, btnDelete40
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.btnSave40_Click", Err.Number, Err.Description, "Saving product 40")
+End Sub
+
+Private Sub btnSave42_Click()
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Billing.SaveProduct Field42, btnSave42, btnDelete42
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.btnSave42_Click", Err.Number, Err.Description, "Saving product 42")
+End Sub
+
+Private Sub btnSave44_Click()
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Billing.SaveProduct Field44, btnSave44, btnDelete44
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.btnSave44_Click", Err.Number, Err.Description, "Saving product 44")
+End Sub
+
+Private Sub btnSave46_Click()
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Billing.SaveProduct Field46, btnSave46, btnDelete46
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.btnSave46_Click", Err.Number, Err.Description, "Saving product 46")
+End Sub
+
+Private Sub btnSave48_Click()
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Billing.SaveProduct Field48, btnSave48, btnDelete48
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.btnSave48_Click", Err.Number, Err.Description, "Saving product 48")
+End Sub
+
+' Delete Button Click Events
+Private Sub btnDelete34_Click()
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Billing.DeleteProduct Field34, btnSave34, btnDelete34
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.btnDelete34_Click", Err.Number, Err.Description, "Deleting product 34")
+End Sub
+
+Private Sub btnDelete36_Click()
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Billing.DeleteProduct Field36, btnSave36, btnDelete36
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.btnDelete36_Click", Err.Number, Err.Description, "Deleting product 36")
+End Sub
+
+Private Sub btnDelete38_Click()
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Billing.DeleteProduct Field38, btnSave38, btnDelete38
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.btnDelete38_Click", Err.Number, Err.Description, "Deleting product 38")
+End Sub
+
+Private Sub btnDelete40_Click()
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Billing.DeleteProduct Field40, btnSave40, btnDelete40
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.btnDelete40_Click", Err.Number, Err.Description, "Deleting product 40")
+End Sub
+
+Private Sub btnDelete42_Click()
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Billing.DeleteProduct Field42, btnSave42, btnDelete42
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.btnDelete42_Click", Err.Number, Err.Description, "Deleting product 42")
+End Sub
+
+Private Sub btnDelete44_Click()
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Billing.DeleteProduct Field44, btnSave44, btnDelete44
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.btnDelete44_Click", Err.Number, Err.Description, "Deleting product 44")
+End Sub
+
+Private Sub btnDelete46_Click()
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Billing.DeleteProduct Field46, btnSave46, btnDelete46
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.btnDelete46_Click", Err.Number, Err.Description, "Deleting product 46")
+End Sub
+
+Private Sub btnDelete48_Click()
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Billing.DeleteProduct Field48, btnSave48, btnDelete48
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.btnDelete48_Click", Err.Number, Err.Description, "Deleting product 48")
+End Sub
+
+    Private Sub SaveBtn_Click()
+        ' LAST MODIFIED APRIL 21, 2026
+        On Error GoTo ErrorHandler
+        If Not EnsureSONumber() Then Exit Sub
+        Call PreviewBillAsPdf
+        Exit Sub
+ErrorHandler:
+        Call HandleError("UBillEntry.SaveBtn_Click", Err.Number, Err.Description, "Save button clicked")
+    End Sub
+
+Private Sub EmailBtn_Click()
+    ' LAST MODIFIED April 18, 2026
+    On Error GoTo ErrorHandler
+
+    Dim currentBill As String
+    Dim i As Long
+
+    Call DisableAllCtrlPnlButtons
+
+    ' Commit the current bill to the database before opening UEmailSelect
+    ' so that a newly created bill appears in lstBolSelect.
+    Call DumpBillData
+
+    ' If DumpBillData was halted (e.g. blank SO number), abort.
+    If mDumpBillHalted Then
+        Call EnableAllCtrlPnlButtons
+        Exit Sub
+    End If
+
+    ' Get current bill number
+    currentBill = Me.Field1.Value
+
+    ' Show the UEmailSelect form
+    UEmailSelect.Show
+
+    ' After form is shown, pre-select the current bill in lstBolSelect
+    If Len(currentBill) > 0 Then
+        For i = 0 To UEmailSelect.lstBolSelect.ListCount - 1
+            If UEmailSelect.lstBolSelect.List(i, 0) = currentBill Then
+                UEmailSelect.lstBolSelect.Selected(i) = True
+                Exit For
+            End If
+        Next i
+
+        ' Always populate txtBolNums with the current bill number
+        UEmailSelect.txtBolNums.text = currentBill
+    End If
+
+    Exit Sub
+
+ErrorHandler:
+    Call HandleError("UBillEntry.EmailBtn_Click", Err.Number, Err.Description, _
+        "Opening email selection form")
+End Sub
+
+' Helper function for EmailBtn_Click
+Private Function IsMultiPartBillForEmail(ByVal billNumber As String) As Boolean
+'***LAST MODIFIED APRIL 14, 2026***
+'   Replaced SavedBills row scan with a tblBills COUNT query.
+    On Error GoTo ErrorHandler
+
+    Dim conn As Object
+    Dim rs   As Object
+
+    IsMultiPartBillForEmail = False
+
+    If Not DBExists() Then Exit Function
+
+    Set conn = GetConnection()
+    If conn Is Nothing Then Exit Function
+
+    Set rs = CreateObject("ADODB.Recordset")
+    rs.Open "SELECT COUNT(*) AS PartCount FROM tblBills " & _
+            "WHERE BillNumber = '" & Replace(Trim(billNumber), "'", "''") & "'", _
+            conn, 0, 1     '--- adOpenForwardOnly, adLockReadOnly
+
+    If Not rs.EOF Then
+        If Not IsNull(rs.Fields("PartCount").Value) Then
+            IsMultiPartBillForEmail = (CLng(rs.Fields("PartCount").Value) > 1)
+        End If
+    End If
+
+    rs.Close
+    Set rs = Nothing
+    CloseConnection conn
+
+    Exit Function
+
+ErrorHandler:
+    On Error Resume Next
+    If Not rs Is Nothing Then
+        If rs.State = 1 Then rs.Close
+        Set rs = Nothing
+    End If
+    CloseConnection conn
+    On Error GoTo 0
+    Call HandleError("UBillEntry.IsMultiPartBillForEmail", Err.Number, Err.Description, _
+                     "Checking if bill is multi-part: " & billNumber)
+    IsMultiPartBillForEmail = False
+End Function
+
+' --- LAST MODIFIED APRIL 21, 2026
+Public Sub shwPg1Btn_Click()
+    On Error GoTo ErrorHandler
+
+    Call ApplyPageLayout(1)
+    Call DumpBillData
+    Call UpdateCtrlPnlData
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.shwPg1Btn_Click", Err.Number, Err.Description, _
+        "Showing page 1")
+End Sub
+
+' --- LAST MODIFIED APRIL 21, 2026
+Public Sub shwPg2Btn_Click()
+    On Error GoTo ErrorHandler
+
+    Call ApplyPageLayout(2)
+    Call DumpBillData
+    Call UpdateCtrlPnlData
+
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.shwPg2Btn_Click", Err.Number, Err.Description, _
+        "Showing page 2")
+End Sub
+
+Private Sub UserForm_Initialize()
+    ' LAST MODIFIED APRIL 26, 2026
+    On Error GoTo ErrorHandler
+
+    hasExited = False
+
+    ' --- Field1 bill number is intentionally NOT set here.
+    ' --- GetNextBillNumber is called in launchBillEntry AFTER the address
+    ' --- is confirmed, so the counter only increments when a bill is actually
+    ' --- created.
+    ' --- mSkipAutoNumbering flag retained for PDF generation safety.
+    If Not m_SkipAutoNumbering Then
+        Me.Field1.Value = ""
+        Me.Field49.Value = 1
+    End If
+
+    ' --- Reset flag immediately after use
+    m_SkipAutoNumbering = False
+
+    Call InitializeUBillEntry
+
+    Exit Sub
+
+ErrorHandler:
+    m_SkipAutoNumbering = False
+    Call HandleError("UBillEntry.UserForm_Initialize", Err.Number, Err.Description, _
+                     "Initializing form")
+End Sub
+
+Private Sub UserForm_QueryClose(Cancel As Integer, CloseMode As Integer)
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    CancelClose = False
+    Call ExitBillEntry_Click
+    If CancelClose Then Cancel = True
+    
+    Exit Sub
+ErrorHandler:
+    Call HandleError("UBillEntry.UserForm_QueryClose", Err.Number, Err.Description, "CloseMode: " & CloseMode)
+End Sub
+
+Private Sub ExitBillEntry_Click()
+    '***LAST MODIFIED APRIL 15, 2026***
+    
+    On Error GoTo ErrorHandler
+        
+    ' Check if bill has zero total - prevent exit if flag is set
+    If CodeData.Cells(1, 29).Value = True And Me.Field17.Value = "0" Then
+        CancelClose = True
+        Exit Sub
+    End If
+    
+    If hasExited Then Exit Sub
+    hasExited = True
+    
+    ' Guard: if no bill number is loaded (e.g. form was initialized empty by
+    ' a standalone Unload call from UEmailSelect), skip the save entirely.
+    ' DumpBillToAccess requires a non-null BillNumber as the primary key.
+    If Trim(Me.Field1.Value) = "" Then
+        Call EnableAllCtrlPnlButtons
+        Unload Me
+        Exit Sub
+    End If
+    
+    
+    
+    Call ClearTempData
+    Call DumpBillData
+    
+    '--- If DumpBillData halted due to blank SO, leave the user in UBillEntry.
+    If mDumpBillHalted Then
+        hasExited = False
+        CancelClose = True
+        Exit Sub
+    End If
+    
+    Me.Hide
+    
+    Call clearCalculator
+    Call CalcSuffix
+    Call UpdateCtrlPnlData
+    
+    ' **NEW: Clear the PrintableBill sheet before closing**
+    Call ClearPrintableBill
+    
+    ' Re-enable CtrlPnl buttons
+    Call EnableAllCtrlPnlButtons
+    
+    ' Reset search mode
+    SearchModeActive = False
+    If USearchBills.Visible Then USearchBills.Hide
+    
+    ' Unload form
+    Unload Me
+    End
+    
+    Exit Sub
+    
+ErrorHandler:
+    Call EnableAllCtrlPnlButtons
+    Call HandleError("UBillEntry.ExitBillEntry_Click", Err.Number, Err.Description, _
+        "Exiting bill entry")
+End Sub
+
+' ============================================================================
+' SUB GoToPreviousValidBill
+' Purpose  Navigates to the previous bill after a deletion.
+'          Called from btnDelete_Click when MultipleBillsDeleted is True.
+'          The deleted bill no longer exists in Access, so FindPreviousBill
+'          queries for the next-lower bill that still exists.
+'          Date April 12, 2026
+' ============================================================================
+Public Sub GoToPreviousValidBill(currentBill As String)
+
+    On Error GoTo ErrorHandler
+
+    Dim conn         As Object
+    Dim rs           As Object
+    Dim previousBill As String
+    Dim previousPart As Long
+
+    '--- Find the previous distinct bill still in Access.
+    previousBill = FindPreviousBill(currentBill)
+
+    If previousBill = "" Then
+        MsgBox "No previous bill exists.", vbExclamation
+        Exit Sub
+    End If
+
+    '--- Get the highest part number for the previous bill.
+    previousPart = 0
+
+    If DBExists Then
+        Set conn = GetConnection
+        If Not conn Is Nothing Then
+            Set rs = CreateObject("ADODB.Recordset")
+            rs.Open "SELECT MAX(PartNumber) AS MaxPart FROM tblBills " & _
+                    "WHERE BillNumber = '" & Replace(previousBill, "'", "") & "'", _
+                    conn, 0, 1    '--- adOpenForwardOnly, adLockReadOnly
+            If Not rs.EOF Then
+                If Not IsNull(rs.Fields("MaxPart").Value) Then
+                    previousPart = CLng(rs.Fields("MaxPart").Value)
+                End If
+            End If
+            rs.Close
+            Set rs = Nothing
+            CloseConnection conn
+        End If
+    End If
+
+    If previousPart = 0 Then
+        MsgBox "No parts found for the previous bill.", vbExclamation
+        Exit Sub
+    End If
+
+    UBillEntry.Field1.Value = previousBill
+    UBillEntry.Field49.Value = previousPart
+    Call RepopulateBillFromAccess
+
+    Exit Sub
+
+ErrorHandler:
+    On Error Resume Next
+    If Not rs Is Nothing Then
+        If rs.State = 1 Then rs.Close
+        Set rs = Nothing
+    End If
+    CloseConnection conn
+    On Error GoTo 0
+    Call HandleError("UBillEntry.GoToPreviousValidBill", Err.Number, Err.Description, _
+                     "Current Bill: " & currentBill)
+
+End Sub
+
+'===========================================================================
+' Sub:     BackBtn_SkipDump
+' Purpose: Navigates to the previous bill without calling DumpBillData first.
+'          Used after a deletion where the current bill no longer exists.
+'          Step 1 - look for a lower part under the same bill number.
+'          Step 2 - find the previous distinct bill number via Access.
+'          Step 3 - load the highest part of that previous bill.
+' Date:    April 12, 2026
+'===========================================================================
+Private Sub BackBtn_SkipDump()
+
+    On Error GoTo ErrorHandler
+
+    Dim conn         As Object
+    Dim rs           As Object
+    Dim currentBill  As String
+    Dim currentPart  As Long
+    Dim previousBill As String
+    Dim previousPart As Long
+
+    '--- DO NOT call DumpBillData here -- we just deleted something.
+    currentBill = UBillEntry.Field1.Value
+    currentPart = UBillEntry.Field49.Value
+
+    '--- Step 1: Look for the highest part number less than currentPart
+    '---         under the same bill number in Access.
+    If DBExists() Then
+        Set conn = GetConnection()
+        If Not conn Is Nothing Then
+            Set rs = CreateObject("ADODB.Recordset")
+            rs.Open "SELECT MAX(PartNumber) AS MaxPart FROM tblBills " & _
+                    "WHERE BillNumber='" & Replace(currentBill, "'", "''") & "'" & _
+                    " AND PartNumber<" & currentPart, _
+                    conn, 0, 1   '--- adOpenForwardOnly, adLockReadOnly
+            If Not rs.EOF Then
+                If Not IsNull(rs.Fields("MaxPart").Value) Then
+                    UBillEntry.Field1.Value = currentBill
+                    UBillEntry.Field49.Value = CLng(rs.Fields("MaxPart").Value)
+                    rs.Close
+                    Set rs = Nothing
+                    CloseConnection conn
+                    Call RepopulateBillFromAccess
+                    Exit Sub
+                End If
+            End If
+            rs.Close
+            Set rs = Nothing
+            CloseConnection conn
+        End If
+    End If
+
+    '--- Step 2: Find the previous distinct bill number via Access.
+    previousBill = FindPreviousBill(currentBill)
+
+    If previousBill = "" Then
+        MsgBox "No previous bill exists.", vbExclamation
+        Exit Sub
+    End If
+
+    '--- Step 3: Load the highest part number for the previous bill.
+    previousPart = 0
+    If DBExists() Then
+        Set conn = GetConnection()
+        If Not conn Is Nothing Then
+            Set rs = CreateObject("ADODB.Recordset")
+            rs.Open "SELECT MAX(PartNumber) AS MaxPart FROM tblBills " & _
+                    "WHERE BillNumber='" & Replace(previousBill, "'", "''") & "'", _
+                    conn, 0, 1   '--- adOpenForwardOnly, adLockReadOnly
+            If Not rs.EOF Then
+                If Not IsNull(rs.Fields("MaxPart").Value) Then
+                    previousPart = CLng(rs.Fields("MaxPart").Value)
+                End If
+            End If
+            rs.Close
+            Set rs = Nothing
+            CloseConnection conn
+        End If
+    End If
+
+    If previousPart > 0 Then
+        UBillEntry.Field1.Value = previousBill
+        UBillEntry.Field49.Value = previousPart
+        Call RepopulateBillFromAccess
+    Else
+        MsgBox "No parts found for the previous bill.", vbExclamation
+    End If
+
+    Exit Sub
+
+ErrorHandler:
+    On Error Resume Next
+    If Not rs Is Nothing Then
+        If rs.State = 1 Then rs.Close
+        Set rs = Nothing
+    End If
+    CloseConnection conn
+    On Error GoTo 0
+    Call HandleError("UBillEntry.BackBtnSkipDump", Err.Number, Err.Description, _
+                     "Current Bill: " & currentBill & ", Part: " & currentPart)
+
+End Sub
+
+' ============================================================================
+' SUB LoadBillForPDFGeneration
+' Purpose  Loads a specific bill into UBillEntry for PDF export only.
+'          Sets mSkipAutoNumbering to suppress auto bill numbering.
+'          Date April 12, 2026
+' ============================================================================
+Public Sub LoadBillForPDFGeneration(billNum As String, partNum As Long)
+
+    On Error GoTo ErrorHandler
+
+    '--- Set flag to skip auto-numbering during Initialize.
+    m_SkipAutoNumbering = True
+
+    '--- Load the form. Initialize will run but skip auto-numbering.
+    Load Me
+
+    '--- NEW: Reset flag here as well as in Initialize.
+    '--- If UBillEntry is already loaded in memory, Initialize does not fire
+    '--- and mSkipAutoNumbering would remain True for the rest of the session.
+    m_SkipAutoNumbering = False
+
+    '--- Set the specific bill/part.
+    Me.Field1.Value = billNum
+    Me.Field49.Value = partNum
+
+    '--- Populate form with bill data from Access.
+    Call RepopulateBillFromAccess    '--- FIX: was RepopulateBillData (dead sub)
+
+    Exit Sub
+
+ErrorHandler:
+    m_SkipAutoNumbering = False    '--- Reset flag on error.
+    Call HandleError("UBillEntry.LoadBillForPDFGeneration", Err.Number, Err.Description, _
+                     "Bill: " & billNum & ", Part: " & partNum)
+
+End Sub
+
+Private Sub ParseOriginCityProvince(ByVal src As String, ByRef outCity As String, ByRef outProvince As String)
+    '--- LAST MODIFIED APRIL 26, 2026
+    '--- Splits Field6 origin line formatted as CITY, PR into separate values
+    '--- for address-book preload and match scoring.
+    On Error GoTo ErrorHandler
+
+    Dim p As Long
+
+    src = UCase$(Trim$(src))
+    outCity = ""
+    outProvince = ""
+
+    p = InStr(1, src, ",")
+    If p > 0 Then
+        outCity = Trim$(Left$(src, p - 1))
+        outProvince = Trim$(Mid$(src, p + 1))
+    Else
+        outCity = Trim$(src)
+    End If
+
+    Exit Sub
+
+ErrorHandler:
+    outCity = ""
+    outProvince = ""
+End Sub
+
+Private Function ExtractOriginExt(ByVal src As String) As String
+    '--- LAST MODIFIED APRIL 26, 2026
+    '--- Pulls EXT value from Field8 if present in the format:
+    '--- (999) 999-9999 EXT 999
+    On Error GoTo ErrorHandler
+
+    Dim p As Long
+
+    src = UCase$(Trim$(src))
+    p = InStr(1, src, " EXT ", vbTextCompare)
+
+    If p > 0 Then
+        ExtractOriginExt = Trim$(Mid$(src, p + 5))
+    Else
+        ExtractOriginExt = ""
+    End If
+
+    Exit Function
+
+ErrorHandler:
+    ExtractOriginExt = ""
+End Function
+
+Private Function ExtractOriginPhone(ByVal src As String) As String
+    '--- LAST MODIFIED APRIL 26, 2026
+    '--- Pulls the phone portion from Field8 and strips any EXT suffix.
+    On Error GoTo ErrorHandler
+
+    Dim p As Long
+
+    src = Trim$(src)
+    p = InStr(1, UCase$(src), " EXT ", vbTextCompare)
+
+    If p > 0 Then
+        ExtractOriginPhone = Trim$(Left$(src, p - 1))
+    Else
+        ExtractOriginPhone = src
+    End If
+
+    Exit Function
+
+ErrorHandler:
+    ExtractOriginPhone = Trim$(src)
+End Function
+
+Private Sub UserForm_Terminate()
+    '***LAST MODIFIED SEPTEMBER 13 2025***
+    On Error GoTo ErrorHandler
+    
+    Call EnableAllCtrlPnlButtons
+    
+    Exit Sub
+ErrorHandler:
+    Call EnableAllCtrlPnlButtons
+    Call HandleError("UBillEntry.UserForm_Terminate", Err.Number, Err.Description, "Terminating form")
+End Sub
+
